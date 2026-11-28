@@ -1,0 +1,4 @@
+Tomato_Bacterial_spot
+Tomato_Early_blight
+Tomato__Tomato_YellowLeaf__Curl_Virus
+Tomato_healthy

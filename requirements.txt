@@ -1,0 +1,8 @@
+# Paquets Python de la station.
+# Sur le Pi : ne pas installer à la main, lancer  bash installer_venv.sh
+#   (numpy, Pillow et Picamera2 y viennent d'apt ; pip n'ajoute que LiteRT).
+# Sur le PC (tests) : uv pip install --python .venv/bin/python -r raspberry-pi/hreth/requirements.txt
+ai-edge-litert      # LiteRT, le nouveau nom de TensorFlow Lite (sinon : tflite-runtime)
+numpy
+pillow
+# hreth_envoi.py n'utilise que la bibliothèque standard (sqlite3, urllib) + Pillow.

@@ -1,0 +1,14 @@
+# Propre à chaque station : jamais dans Git
+# - configuration + jeton (secret)
+station.ini
+# - photos, journal.csv, file d'attente, miniatures
+captures/
+# - environnement Python (créé sur le Pi par installer_venv.sh)
+.venv/
+
+# Fichiers générés
+__pycache__/
+*.pyc
+*.db
+journal*.csv
+hreth_detect.avant_git.py

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""HRETH-TECH - detection des maladies de la tomate sur Raspberry Pi 4.
+
+Prend une photo avec la camera (ou lit une image), verifie qu'elle montre bien une feuille,
+la passe dans le modele ResNet50 converti en TensorFlow Lite, puis enregistre le resultat
+dans un journal CSV et dans la file d'envoi (hreth_envoi.py).
+
+Statuts : sain | maladie | incertain (confiance < seuil) | pas_de_feuille (controle refuse).
+
+Exemples :
+  python3 hreth_detect.py --image feuille.jpg          # tester sur une image
+  python3 hreth_detect.py                              # photo avec la camera
+  python3 hreth_detect.py --recadrage 0.6              # garder le centre (60 %) de la photo
+  python3 hreth_detect.py --position pos1 --envoyer    # puis envoyer au serveur (hreth_envoi.py)
+  python3 hreth_detect.py --image x.jpg --sans-controle   # sauter le controle de feuille
+"""
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+import numpy as np
+from PIL import Image
+
+try:                                    # LiteRT (nouveau nom de TensorFlow Lite)
+    from ai_edge_litert.interpreter import Interpreter
+except ImportError:                     # ancienne version
+    from tflite_runtime.interpreter import Interpreter
+
+ICI = os.path.dirname(os.path.abspath(__file__))
+
+# Controle de presence d'une feuille. Seuils fixes sur des images de test : a ajuster avec
+# de vraies photos du Pi (les valeurs mesurees sont dans journal.csv).
+SEUIL_EXG = 0.10          # indice de vert (2g - r - b) au-dela duquel un pixel est vegetal
+PART_VEGETALE_MIN = 0.15  # au moins 15 % de l'image doit etre du vegetal
+COHERENCE_MIN = 0.60      # le vegetal doit former des zones pleines, pas des points epars
+LUMINOSITE_MIN, LUMINOSITE_MAX = 35, 235
+NETTETE_MIN = 8.0         # variance du laplacien (image 256 px) : en dessous, photo floue
+NOMS_FR = {
+    "Tomato_Bacterial_spot": "Tache bactérienne",
+    "Tomato_Early_blight": "Alternariose (brûlure précoce)",
+    "Tomato__Tomato_YellowLeaf__Curl_Virus": "Virus de l'enroulement jaune (TYLCV)",
+    "Tomato_healthy": "Feuille saine",
+}
+
+
+def photographier(chemin):
+    """Prend une photo avec la camera Raspberry Pi et l'enregistre en JPEG.
+    Picamera2 si elle est disponible dans cet environnement Python, sinon la commande rpicam-still."""
+    try:
+        from picamera2 import Picamera2
+    except ImportError:
+        import shutil
+        import subprocess
+        cmd = shutil.which("rpicam-still") or shutil.which("libcamera-still")
+        if cmd is None:
+            raise SystemExit("Ni Picamera2 ni rpicam-still : installer la caméra (voir rpicam-hello --list-cameras).")
+        subprocess.run([cmd, "-n", "-t", "2000", "--autofocus-on-capture", "-o", chemin], check=True)
+        return chemin
+    cam = Picamera2()
+    cam.configure(cam.create_still_configuration())
+    cam.start()
+    time.sleep(2)                       # laisser l'exposition se regler
+    try:
+        cam.autofocus_cycle()           # camera 12 MP a mise au point automatique
+    except Exception:
+        pass
+    cam.capture_file(chemin)
+    cam.stop()
+    cam.close()
+    return chemin
+
+
+def recadrer(chemin, recadrage=1.0):
+    """Carre central de la photo (sans deformer la feuille)."""
+    img = Image.open(chemin).convert("RGB")
+    l, h = img.size
+    cote = int(min(l, h) * recadrage)
+    g, haut = (l - cote) // 2, (h - cote) // 2
+    return img.crop((g, haut, g + cote, haut + cote))
+
+
+def vers_tenseur(img, taille=224):
+    """224 x 224, valeurs 0-255. Le modele contient deja preprocess_input de ResNet50 :
+    on ne normalise pas ici."""
+    return np.asarray(img.resize((taille, taille), Image.BILINEAR), dtype=np.float32)[None, ...]
+
+
+def verifier_feuille(img):
+    """Controle rapide (quelques ms, numpy seul) que l'image montre une feuille exploitable.
+
+    Le modele ne sait pas dire « ce n'est pas une feuille » : sur une image sans feuille, il
+    choisit quand meme une maladie, parfois avec 100 % de confiance. Ce controle ecarte
+    les cas evidents : nuit, surexposition, sol nu, ciel, mur, flou, vegetal en points epars.
+    Il ne distingue pas une feuille de tomate d'une autre plante.
+    Renvoie (feuille_ok, raison, mesures).
+    """
+    p = np.asarray(img.resize((128, 128), Image.BILINEAR), dtype=np.float32)
+    gris = p.mean(axis=2)
+    exg = (2 * p[..., 1] - p[..., 0] - p[..., 2]) / (p.sum(axis=2) + 1e-6)   # vert, jaune > 0
+    vegetal = (exg > SEUIL_EXG) & (gris > 25)
+    centre = vegetal[1:-1, 1:-1]
+    plein = centre & vegetal[:-2, 1:-1] & vegetal[2:, 1:-1] & vegetal[1:-1, :-2] & vegetal[1:-1, 2:]
+    g2 = np.asarray(img.convert("L").resize((256, 256), Image.BILINEAR), dtype=np.float32)
+    laplacien = g2[:-2, 1:-1] + g2[2:, 1:-1] + g2[1:-1, :-2] + g2[1:-1, 2:] - 4 * g2[1:-1, 1:-1]
+
+    m = {"part_vegetale": round(float(vegetal.mean()), 3),
+         "coherence": round(float(plein.sum() / max(int(centre.sum()), 1)), 3),
+         "luminosite": round(float(gris.mean()), 1),
+         "nettete": round(float(laplacien.var()), 1)}
+    if m["luminosite"] < LUMINOSITE_MIN:
+        return False, "image trop sombre", m
+    if m["luminosite"] > LUMINOSITE_MAX:
+        return False, "image surexposée", m
+    if m["part_vegetale"] < PART_VEGETALE_MIN:
+        return False, f"pas assez de végétal ({m['part_vegetale']:.0%})", m
+    if m["coherence"] < COHERENCE_MIN:
+        return False, "végétal épars, pas de feuille nette", m
+    if m["nettete"] < NETTETE_MIN:
+        return False, "image floue", m
+    return True, "", m
+
+
+def ecrire_journal(journal, resultat):
+    """Ajoute une ligne au CSV. Si les colonnes ont change (ancienne version du script),
+    l'ancien journal est renomme au lieu d'etre melange avec le nouveau."""
+    colonnes = list(resultat)
+    if os.path.exists(journal):
+        with open(journal, newline="", encoding="utf-8") as f:
+            entete = next(csv.reader(f), None)
+        if entete != colonnes:
+            os.rename(journal, journal.replace(".csv", datetime.now().strftime("_avant_%Y%m%d-%H%M%S.csv")))
+    nouveau = not os.path.exists(journal)
+    with open(journal, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=colonnes)
+        if nouveau:
+            w.writeheader()
+        w.writerow(resultat)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Détection des maladies de la tomate (HRETH-TECH)")
+    p.add_argument("--modele", default=os.path.join(ICI, "tomato_resnet50_v1.tflite"))
+    p.add_argument("--etiquettes", default=os.path.join(ICI, "labels.txt"))
+    p.add_argument("--image", help="image à analyser ; sans cette option, on prend une photo")
+    p.add_argument("--dossier", default=os.path.join(ICI, "captures"), help="photos et journal")
+    p.add_argument("--seuil", type=float, default=0.70, help="confiance minimale pour conclure")
+    p.add_argument("--recadrage", type=float, default=1.0, help="part du carré central gardée (0-1)")
+    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--position", help="position de la caméra (pos0, pos1, pos2)")
+    p.add_argument("--envoyer", action="store_true", help="envoyer la file au serveur juste après")
+    p.add_argument("--sans-controle", action="store_true", help="ne pas vérifier la présence d'une feuille")
+    a = p.parse_args()
+
+    os.makedirs(a.dossier, exist_ok=True)
+    horodatage = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    chemin = a.image or photographier(os.path.join(a.dossier, f"{horodatage}.jpg"))
+
+    etiquettes = [l.strip() for l in open(a.etiquettes, encoding="utf-8") if l.strip()]
+    img = recadrer(chemin, a.recadrage)
+    if a.sans_controle:
+        feuille_ok, raison, mesures = True, "", {}
+    else:
+        feuille_ok, raison, mesures = verifier_feuille(img)
+
+    # Toujours les memes colonnes, pour que le journal CSV reste lisible
+    resultat = {"horodatage": horodatage, "image": os.path.basename(chemin), "classe": None,
+                "nom": None, "confiance": None, "statut": "pas_de_feuille", "raison": raison,
+                "duree_ms": None}
+    resultat.update({k: mesures.get(k) for k in ("part_vegetale", "coherence", "luminosite", "nettete")})
+    resultat.update({f"p_{e}": None for e in etiquettes})
+
+    if feuille_ok:                      # le modele n'est charge que s'il y a une feuille
+        it = Interpreter(model_path=a.modele, num_threads=a.threads)
+        it.allocate_tensors()
+        entree, sortie = it.get_input_details()[0], it.get_output_details()[0]
+        t0 = time.perf_counter()
+        it.set_tensor(entree["index"], vers_tenseur(img))
+        it.invoke()
+        probas = it.get_tensor(sortie["index"])[0]
+        duree_ms = round(1000 * (time.perf_counter() - t0))
+
+        k = int(np.argmax(probas))
+        classe, confiance = etiquettes[k], float(probas[k])
+        if confiance < a.seuil:
+            statut, raison = "incertain", f"confiance < {a.seuil}"   # ne pas alerter : reprendre une photo
+        elif classe == "Tomato_healthy":
+            statut = "sain"
+        else:
+            statut = "maladie"
+        resultat.update({"classe": classe, "nom": NOMS_FR.get(classe, classe),
+                         "confiance": round(confiance, 3), "statut": statut, "raison": raison,
+                         "duree_ms": duree_ms})
+        resultat.update({f"p_{e}": round(float(v), 4) for e, v in zip(etiquettes, probas)})
+
+    ecrire_journal(os.path.join(a.dossier, "journal.csv"), resultat)
+    print(json.dumps(resultat, ensure_ascii=False))
+
+    # File d'attente d'envoi (hreth_envoi.py) : une panne ici ne doit jamais casser la détection
+    try:
+        import hreth_envoi
+        hreth_envoi.ajouter(resultat, chemin, position=a.position,
+                            version_modele=os.path.splitext(os.path.basename(a.modele))[0])
+        if a.envoyer:
+            print(json.dumps({"envoi": hreth_envoi.envoyer()}, ensure_ascii=False))
+    except Exception as e:
+        print(f"[envoi] {e}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
