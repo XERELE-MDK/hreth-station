@@ -58,6 +58,11 @@ def lire_config():
         "envoi": {"photos": "maladie", "taille_miniature": "320", "delai_max_s": "120",
                   "delai_requete_s": "30"},
         "stockage": {"dossier": os.path.join(ICI, "captures")},
+        # Utilises par hreth_cycle.py (cycle complet de la station)
+        "esp32": {"actif": "oui", "port": "/dev/ttyAMA3", "vitesse": "115200"},
+        "cycle": {"positions": "pos0:90:60", "attente_servo_s": "1.5", "eteindre": "non",
+                  "delai_envoi_s": "120", "sans_modele": "non"},
+        "sms": {"numeros": "", "port": "/dev/serial0", "vitesse": "9600", "max_par_jour": "1"},
     })
     c.read(FICHIER_CONFIG, encoding="utf-8")
     if os.environ.get("HRETH_URL"):

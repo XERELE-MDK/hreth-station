@@ -12,7 +12,7 @@ echo "== 1/4 Paquets systeme (camera, numpy et Pillow compiles pour le Pi)"
 # Picamera2 n'existe que via apt. numpy et Pillow viennent aussi d'apt : ce sont ceux
 # avec lesquels Picamera2 a ete compilee (un numpy de pip trop recent peut la casser).
 manquants=()
-for p in python3-venv python3-picamera2 python3-numpy python3-pil; do
+for p in python3-venv python3-picamera2 python3-numpy python3-pil python3-gpiozero; do
     dpkg -s "$p" >/dev/null 2>&1 || manquants+=("$p")
 done
 if ((${#manquants[@]})); then
@@ -47,7 +47,7 @@ for nom, module in (("LiteRT", "ai_edge_litert.interpreter"), ("tflite-runtime",
         pass
 else:
     print("   ERREUR : ni LiteRT ni tflite-runtime"); ok = False
-for nom in ("numpy", "PIL", "picamera2"):
+for nom in ("numpy", "PIL", "picamera2", "serial", "gpiozero"):
     try:
         m = importlib.import_module(nom); print(f"   {nom} {getattr(m, '__version__', '')} : OK")
     except Exception as e:                 # ex. numpy de pip incompatible avec Picamera2

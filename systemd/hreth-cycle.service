@@ -1,0 +1,20 @@
+# HRETH-TECH - le cycle de la station, lancé à chaque démarrage du Pi (l'ESP32 allume le Pi par
+# le relais une fois par jour). Installation, sur le Pi :
+#   sudo cp systemd/hreth-cycle.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable hreth-cycle.service
+# Pendant la mise au point, laisser « eteindre = non » dans station.ini.
+[Unit]
+Description=HRETH-TECH - cycle de la station (météo, photos, relevés, envoi, alerte)
+Wants=network-online.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+User=hr
+WorkingDirectory=/home/hr/hreth
+ExecStart=/home/hr/hreth/.venv/bin/python /home/hr/hreth/hreth_cycle.py
+# L'ESP32 coupe de toute façon au bout de 8 min
+TimeoutStartSec=420
+
+[Install]
+WantedBy=multi-user.target

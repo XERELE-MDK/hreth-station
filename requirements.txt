@@ -5,4 +5,5 @@
 ai-edge-litert      # LiteRT, le nouveau nom de TensorFlow Lite (sinon : tflite-runtime)
 numpy
 pillow
+pyserial           # liaisons série avec l'ESP32 et le SIM800L (hreth_cycle.py)
 # hreth_envoi.py n'utilise que la bibliothèque standard (sqlite3, urllib) + Pillow.

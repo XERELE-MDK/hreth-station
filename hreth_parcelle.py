@@ -80,12 +80,18 @@ def mesures_cases(img, lignes, colonnes, ox, oy, taille, reduction=4):
     return vegetal.mean(axis=(2, 3)), vert, part_jaune
 
 
-def risque_climat(temperature, humidite):
+def risque_climat(temperature, humidite, heures_humides=None):
     """Risque climatique 0-1 (PROVISOIRE, a valider par l'agronome) : les maladies fongiques
-    et bacteriennes de la tomate aiment l'humidite elevee et la chaleur moderee."""
-    if humidite is None:
+    et bacteriennes de la tomate aiment l'humidite elevee et la chaleur moderee.
+
+    Avec l'historique de l'ESP32, on compte les heures d'humidite >= 90 % sur 24 h (surtout la
+    nuit) : bien plus parlant qu'une seule mesure a 10:00, ou l'air est deja sec."""
+    if heures_humides is not None:
+        r = 1.0 if heures_humides >= 10 else 0.7 if heures_humides >= 6 else 0.4 if heures_humides >= 3 else 0.1
+    elif humidite is None:
         return None
-    r = 1.0 if humidite >= 90 else 0.7 if humidite >= 80 else 0.4 if humidite >= 70 else 0.1
+    else:
+        r = 1.0 if humidite >= 90 else 0.7 if humidite >= 80 else 0.4 if humidite >= 70 else 0.1
     if temperature is not None and not 18 <= temperature <= 30:
         r *= 0.5
     return round(r, 2)
@@ -127,10 +133,13 @@ def releves_de_reference(base, quand, position, cle):
 
 # ---------------------------------------------------------------- score et carte
 def score_case(p_maladie, part_jaune, degradation, climat):
-    """Moyenne ponderee des indicateurs disponibles, ramenee sur 100."""
+    """Moyenne ponderee des indicateurs disponibles, ramenee sur 100.
+
+    La degradation ne compte que si la case s'est AGGRAVEE : « pas pire qu'hier » n'est pas un
+    signe de bonne sante, et ne doit pas faire baisser le score d'une zone qui reste jaunie."""
     composantes = {"modele": p_maladie,
                    "jaune": None if part_jaune is None else min(1.0, part_jaune / JAUNE_MAX),
-                   "evolution": degradation, "climat": climat}
+                   "evolution": degradation if degradation else None, "climat": climat}
     dispo = {k: v for k, v in composantes.items() if v is not None}
     if not dispo:
         return None
@@ -177,8 +186,9 @@ def dessiner_carte(photo_reduite, cases, prioritaires, k, ox, oy, taille):
 # ---------------------------------------------------------------- releve complet
 def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidite=None,
              seuil=0.70, modele=None, etiquettes=None, threads=4, max_cases_modele=200,
-             sans_modele=False, dossier=None, quand=None):
-    """Analyse une photo de parcelle. Renvoie (releve, photo_reduite, carte)."""
+             sans_modele=False, dossier=None, quand=None, climat_24h=None):
+    """Analyse une photo de parcelle. Renvoie (releve, photo_reduite, carte).
+    `climat_24h` : resume de materiel.esp32.resume_climat (heures humides, min, max)."""
     modele = modele or os.path.join(ICI, "tomato_resnet50_v1.tflite")
     etiquettes = etiquettes or os.path.join(ICI, "labels.txt")
     dossier = dossier or os.path.join(ICI, "captures")
@@ -192,7 +202,9 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
         raise SystemExit(f"Image trop petite ({largeur}x{hauteur}) pour des cases de {taille} px")
     feuille_ok, raison, controle = verifier_feuille(img)       # photo globale : nuit, flou...
     part_veg, vert, part_jaune = mesures_cases(img, lignes, colonnes, ox, oy, taille)
-    climat = risque_climat(temperature, humidite)
+    c24 = {k: v for k, v in (climat_24h or {}).items()
+           if k in ("heures_humides_24h", "t_min_24h", "t_max_24h", "mesures_24h")}
+    climat = risque_climat(temperature, humidite, c24.get("heures_humides_24h"))
 
     # Niveau 2 : modele de feuille sur les cases pleines de vegetal (les plus pleines d'abord)
     diagnostics, duree_modele = {}, 0
@@ -273,7 +285,7 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
         "grille": {"lignes": lignes, "colonnes": colonnes, "taille_case_px": taille,
                    "origine_x": ox, "origine_y": oy, "largeur_image": largeur, "hauteur_image": hauteur},
         "controle": {"exploitable": feuille_ok, "raison": raison or None, **controle},
-        "meteo": {"temperature_c": temperature, "humidite_pct": humidite, "risque_climat": climat},
+        "meteo": {"temperature_c": temperature, "humidite_pct": humidite, "risque_climat": climat, **c24},
         "resume": resume, "cases": cases,
         "durees_ms": {"modele": duree_modele, "total": round(1000 * (time.perf_counter() - t0))},
     }
@@ -293,6 +305,38 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
     return releve, reduite, carte
 
 
+def faire_releve(position=None, image=None, temperature=None, humidite=None, climat_24h=None,
+                 dossier=None, quand=None, taille=TAILLE_CASE, seuil=0.70, max_cases_modele=200,
+                 sans_modele=False, mettre_en_file=True, photographe=None):
+    """Photo (ou image donnee) -> analyse -> fichiers dans captures/releves/ -> file d'envoi.
+    Utilise par la ligne de commande et par hreth_cycle.py. Renvoie un dictionnaire de resultat."""
+    dossier = dossier or os.path.join(ICI, "captures")
+    quand = quand or datetime.now().astimezone()
+    dossier_releves = os.path.join(dossier, "releves")
+    os.makedirs(dossier_releves, exist_ok=True)
+    base_nom = os.path.join(dossier_releves, quand.strftime("%Y-%m-%d_%H-%M-%S") + (f"_{position}" if position else ""))
+    chemin = image or (photographe or photographier)(base_nom + ".jpg")
+
+    releve, reduite, carte = analyser(chemin, position, taille, temperature, humidite, seuil,
+                                      max_cases_modele=max_cases_modele, sans_modele=sans_modele,
+                                      dossier=dossier, quand=quand, climat_24h=climat_24h)
+    reduite.save(base_nom + "_reduite.jpg", "JPEG", quality=75, optimize=True)
+    carte.save(base_nom + "_carte.jpg", "JPEG", quality=80, optimize=True)
+    with open(base_nom + ".json", "w", encoding="utf-8") as f:
+        json.dump(releve, f, ensure_ascii=False, indent=1)
+
+    en_file = False
+    if mettre_en_file:                   # une panne ici ne doit jamais casser le releve
+        try:
+            import hreth_envoi
+            station = hreth_envoi.lire_config()["station"]["nom"]
+            hreth_envoi.ajouter_releve(dict(releve, station=station), base_nom + "_reduite.jpg")
+            en_file = True
+        except Exception as e:
+            print(f"[envoi] {e}", file=sys.stderr)
+    return {"releve": releve, "carte": base_nom + "_carte.jpg", "en_file": en_file}
+
+
 def main():
     p = argparse.ArgumentParser(description="Relevé quotidien d'une parcelle (HRETH-TECH)")
     p.add_argument("--image", help="photo à analyser ; sans cette option, on prend une photo")
@@ -309,37 +353,23 @@ def main():
     a = p.parse_args()
     quand = datetime.fromisoformat(a.date).astimezone() if a.date else datetime.now().astimezone()
 
-    dossier_releves = os.path.join(a.dossier, "releves")
-    os.makedirs(dossier_releves, exist_ok=True)
-    horodatage = quand.strftime("%Y-%m-%d_%H-%M-%S")
-    chemin = a.image or photographier(os.path.join(dossier_releves, f"{horodatage}.jpg"))
-
-    releve, reduite, carte = analyser(chemin, a.position, a.taille_case, a.temperature, a.humidite,
-                                      a.seuil, max_cases_modele=a.max_cases_modele,
-                                      sans_modele=a.sans_modele, dossier=a.dossier, quand=quand)
-    base_nom = os.path.join(dossier_releves, horodatage)
-    reduite.save(base_nom + "_reduite.jpg", "JPEG", quality=75, optimize=True)
-    carte.save(base_nom + "_carte.jpg", "JPEG", quality=80, optimize=True)
-    with open(base_nom + ".json", "w", encoding="utf-8") as f:
-        json.dump(releve, f, ensure_ascii=False, indent=1)
-
+    resultat = faire_releve(a.position, a.image, a.temperature, a.humidite, dossier=a.dossier, quand=quand,
+                            taille=a.taille_case, seuil=a.seuil, max_cases_modele=a.max_cases_modele,
+                            sans_modele=a.sans_modele)
+    releve = resultat["releve"]
     r = releve["resume"]
     print(json.dumps({"releve": releve["id"], "exploitable": releve["controle"]["exploitable"],
                       "raison": releve["controle"]["raison"], **{k: r[k] for k in (
                           "niveau", "score_max", "score_moyen", "cases", "cases_vegetales",
                           "cases_analysees", "cases_malades", "cases_malades_par_classe")},
                       "zones_prioritaires": r["zones_prioritaires"], "durees_ms": releve["durees_ms"],
-                      "carte": base_nom + "_carte.jpg"}, ensure_ascii=False))
-
-    # File d'attente d'envoi : une panne ici ne doit jamais casser le releve
-    try:
-        import hreth_envoi
-        station = hreth_envoi.lire_config()["station"]["nom"]
-        hreth_envoi.ajouter_releve(dict(releve, station=station), base_nom + "_reduite.jpg")
-        if a.envoyer:
+                      "carte": resultat["carte"]}, ensure_ascii=False))
+    if a.envoyer:
+        try:
+            import hreth_envoi
             print(json.dumps({"envoi": hreth_envoi.envoyer()}, ensure_ascii=False))
-    except Exception as e:
-        print(f"[envoi] {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"[envoi] {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":
