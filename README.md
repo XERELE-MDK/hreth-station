@@ -36,4 +36,4 @@ Si `requirements.txt` a changé : `bash installer_venv.sh`.
 .venv/bin/python hreth_envoi.py envoyer                      # renvoyer ce qui reste
 ```
 
-Le format d'envoi vers le serveur est décrit dans `API_ENVOI.md` (dépôt du projet, côté PC).
+Le format d'envoi vers le serveur est décrit dans `API_ENVOI.md`, dans le dépôt du serveur (`hreth-serveur`).
