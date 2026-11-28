@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """HRETH-TECH - file d'attente et envoi des resultats au serveur.
 
+Deux types d'envoi : une « capture » (une feuille, hreth_detect.py) et un « releve »
+(une parcelle vue d'en haut, decoupee en cases, hreth_parcelle.py).
+
 Chaque resultat est d'abord enregistre dans une base SQLite sur le Pi (la file d'attente).
 L'envoi se fait ensuite, quand le reseau le permet : ce qui n'est pas parti reste dans la file
 et repart au cycle suivant. Chaque capture a un identifiant unique (UUID) : si un envoi est
@@ -36,10 +39,13 @@ CREATE TABLE IF NOT EXISTS captures (
     etat            TEXT NOT NULL DEFAULT 'en_attente',
     tentatives      INTEGER NOT NULL DEFAULT 0,
     derniere_erreur TEXT,
-    envoye_le       TEXT
+    envoye_le       TEXT,
+    type            TEXT NOT NULL DEFAULT 'capture'
 );
 CREATE INDEX IF NOT EXISTS idx_captures_etat ON captures (etat, cree_le);
 """
+# type d'envoi -> (adresse sur le serveur, nom du champ fichier)
+ROUTES = {"capture": ("/api/v1/captures/", "miniature"), "releve": ("/api/v1/releves/", "photo")}
 # etat : en_attente -> envoye (2xx) ou rejete (400 : a inspecter, ne bloque pas la file)
 
 
@@ -66,6 +72,10 @@ def ouvrir_base(dossier):
     base = sqlite3.connect(os.path.join(dossier, "file_envoi.db"), timeout=10)
     base.row_factory = sqlite3.Row
     base.executescript(SCHEMA)
+    colonnes = {c[1] for c in base.execute("PRAGMA table_info(captures)")}
+    if "type" not in colonnes:                     # base creee par une version precedente
+        base.execute("ALTER TABLE captures ADD COLUMN type TEXT NOT NULL DEFAULT 'capture'")
+        base.commit()
     return base
 
 
@@ -133,6 +143,23 @@ def ajouter(resultat, chemin_image=None, position=None, temperature_c=None, humi
     return ident
 
 
+def ajouter_releve(donnees, chemin_photo=None, config=None):
+    """Met un releve de parcelle (deja construit par hreth_parcelle.py) dans la file.
+    `chemin_photo` : la photo reduite a envoyer avec le releve. Aucun acces reseau."""
+    config = config or lire_config()
+    donnees = dict(donnees)
+    donnees.setdefault("id", str(uuid.uuid4()))
+    donnees.setdefault("station", config["station"]["nom"])
+    donnees.setdefault("horodatage", maintenant())
+    donnees["type"] = "releve"
+    photo = chemin_photo if chemin_photo and os.path.exists(chemin_photo) else None
+    with ouvrir_base(config["stockage"]["dossier"]) as base:
+        base.execute("INSERT INTO captures (id, cree_le, donnees, miniature, type) VALUES (?, ?, ?, ?, ?)",
+                     (donnees["id"], donnees["horodatage"], json.dumps(donnees, ensure_ascii=False),
+                      photo, "releve"))
+    return donnees["id"]
+
+
 def _multipart(champs, fichiers):
     """Corps multipart/form-data, sans dependance externe."""
     limite = uuid.uuid4().hex
@@ -148,15 +175,17 @@ def _multipart(champs, fichiers):
     return bytes(corps), f"multipart/form-data; boundary={limite}"
 
 
-def _poster(url, jeton, donnees_json, miniature, delai):
-    """Envoie une capture. Renvoie le code HTTP ; leve OSError si le reseau ne repond pas."""
+def _poster(url, jeton, donnees_json, fichier, delai, type_envoi="capture"):
+    """Envoie une capture ou un releve. Renvoie le code HTTP ; leve OSError si le reseau
+    ne repond pas."""
+    adresse, champ_fichier = ROUTES[type_envoi]
     fichiers = {}
-    if miniature and os.path.exists(miniature):
-        with open(miniature, "rb") as f:
-            fichiers["miniature"] = (os.path.basename(miniature), f.read(), "image/jpeg")
+    if fichier and os.path.exists(fichier):
+        with open(fichier, "rb") as f:
+            fichiers[champ_fichier] = (os.path.basename(fichier), f.read(), "image/jpeg")
     corps, type_contenu = _multipart({"donnees": donnees_json}, fichiers)
     requete = urllib.request.Request(
-        url.rstrip("/") + "/api/v1/captures/", data=corps, method="POST",
+        url.rstrip("/") + adresse, data=corps, method="POST",
         headers={"Content-Type": type_contenu, "Authorization": f"Token {jeton}",
                  "User-Agent": "hreth-station/1"})
     try:
@@ -183,7 +212,7 @@ def envoyer(delai_max=None, config=None):
             resume["arret"] = "pas de serveur configuré (station.ini)"
         else:
             fin = time.monotonic() + delai_max
-            lignes = base.execute("SELECT id, donnees, miniature FROM captures "
+            lignes = base.execute("SELECT id, donnees, miniature, type FROM captures "
                                   "WHERE etat = 'en_attente' ORDER BY cree_le, rowid").fetchall()
             for ligne in lignes:
                 restant = fin - time.monotonic()
@@ -192,7 +221,7 @@ def envoyer(delai_max=None, config=None):
                     break
                 try:
                     code = _poster(url, jeton, ligne["donnees"], ligne["miniature"],
-                                   min(delai_requete, restant))
+                                   min(delai_requete, restant), ligne["type"])
                 except OSError as e:               # pas de reseau, delai depasse, serveur eteint
                     code, erreur = None, f"réseau : {e}"
                 else:

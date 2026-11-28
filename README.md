@@ -7,7 +7,8 @@ quand le réseau le permet.
 | Fichier | Rôle |
 |---|---|
 | `hreth_detect.py` | photo → contrôle de feuille → diagnostic → `captures/journal.csv` + file d'envoi |
-| `hreth_envoi.py` | file d'attente SQLite (`captures/file_envoi.db`) et envoi au serveur |
+| `hreth_parcelle.py` | relevé quotidien de la parcelle vue d'en haut (~1 m) : grille de cases, mesures, modèle, score de risque, carte de chaleur |
+| `hreth_envoi.py` | file d'attente SQLite (`captures/file_envoi.db`) et envoi au serveur (captures et relevés) |
 | `tomato_resnet50_v1.tflite`, `labels.txt` | le modèle et l'ordre de ses 4 classes |
 | `station.exemple.ini` | modèle de configuration, à copier en `station.ini` |
 | `installer_venv.sh` | crée l'environnement Python `.venv` sur le Pi |
@@ -29,6 +30,8 @@ Si `requirements.txt` a changé : `bash installer_venv.sh`.
 ```bash
 .venv/bin/python hreth_detect.py --position pos1 --envoyer   # photo + diagnostic + envoi
 .venv/bin/python hreth_detect.py --image feuille.jpg         # tester sur une image
+.venv/bin/python hreth_parcelle.py --envoyer                 # relevé de la parcelle + envoi
+.venv/bin/python hreth_parcelle.py --image parcelle.jpg      # relevé sur une image
 .venv/bin/python hreth_envoi.py etat                         # file d'attente
 .venv/bin/python hreth_envoi.py envoyer                      # renvoyer ce qui reste
 ```
