@@ -1,15 +1,15 @@
-# Programme de l'ESP32 (`hreth_esp32/`)
+# ESP32 firmware (`hreth_esp32/`)
 
-L'ESP32 est le contrôleur matériel de la station : il dort, mesure le climat toutes les 15 min
-(DHT22), allume le Pi une fois par jour à 10:00 par le relais, pilote les servos sur ordre du Pi,
-puis coupe le Pi 25 s après « terminé » (ou au bout de 8 min si le Pi ne répond plus).
+The ESP32 is the station's hardware controller: it sleeps, measures the climate every 15 min
+(DHT22), powers the Pi on once a day at 10:00 through the relay, drives the servos on the Pi's
+orders, then powers the Pi off 25 s after "done" (or after 8 min if the Pi stops responding).
 
-## Téléverser (depuis le PC, câble USB)
+## Uploading (from the PC, USB cable)
 
-**Arduino IDE** : ouvrir `hreth_esp32/hreth_esp32.ino`, carte **ESP32 Dev Module**, bibliothèques
-**DHT sensor library** (Adafruit) et **ESP32Servo**, puis « Téléverser ».
+**Arduino IDE**: open `hreth_esp32/hreth_esp32.ino`, board **ESP32 Dev Module**, libraries
+**DHT sensor library** (Adafruit) and **ESP32Servo**, then "Upload".
 
-**En ligne de commande** (l'`arduino-cli` est fourni avec Arduino IDE) :
+**Command line** (`arduino-cli` ships with Arduino IDE):
 
 ```bash
 CLI=/opt/arduino-ide/resources/app/lib/backend/resources/arduino-cli
@@ -17,23 +17,23 @@ $CLI compile --fqbn esp32:esp32:esp32 firmware/hreth_esp32
 $CLI upload  --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 firmware/hreth_esp32
 ```
 
-Vérifié : compile avec le cœur esp32 3.3.12 (24 % de la mémoire programme).
+Verified: compiles with the esp32 core 3.3.12 (24 % of program memory).
 
-## Messages de débogage
+## Debug messages
 
-Moniteur série USB à 115200 bauds : `# mesure 27.4 C 81.0 %`, `# cycle : allumage du Pi`,
+USB serial monitor at 115200 baud: `# mesure 27.4 C 81.0 %`, `# cycle : allumage du Pi`,
 `# sommeil 900 s`…
 
-## Avant de téléverser : à vérifier dans le haut du fichier
+## Before uploading: check the top of the file
 
-| Réglage | Valeur par défaut |
+| Setting | Default |
 |---|---|
-| `RELAIS_ACTIF_HAUT` | `true` (mettre `false` si le module relais s'active à l'état bas) |
-| Broches | DHT22 GPIO4, servos GPIO18 / GPIO19, relais GPIO26, « terminé » GPIO27, liaison série GPIO16 (RX) / GPIO17 (TX) |
-| `HEURE_CYCLE`, `MINUTE_CYCLE` | 10:00 (heure de la Mauritanie = UTC) |
-| `PAN_MIN/MAX`, `TILT_MIN/MAX` | limites des servos : à régler pour ne jamais forcer un axe |
+| `RELAIS_ACTIF_HAUT` | `true` (set `false` if the relay module is active-low) |
+| Pins | DHT22 GPIO4, servos GPIO18 / GPIO19, relay GPIO26, "done" GPIO27, serial link GPIO16 (RX) / GPIO17 (TX) |
+| `HEURE_CYCLE`, `MINUTE_CYCLE` | 10:00 (Mauritania time = UTC) |
+| `PAN_MIN/MAX`, `TILT_MIN/MAX` | servo limits: set them so an axis is never forced |
 
-## Comportement à la mise sous tension
+## Behaviour at power-up
 
-Brancher la batterie (ou un reset) déclenche **un cycle tout de suite** : pratique pour vérifier
-la station sur place. Ensuite, l'ESP32 reçoit l'heure exacte du Pi et se cale sur 10:00 chaque jour.
+Connecting the battery (or a reset) starts **a cycle immediately**: handy to check the station
+on site. The ESP32 then receives the exact time from the Pi and runs at 10:00 every day.

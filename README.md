@@ -1,78 +1,77 @@
-# HRETH-TECH — logiciel de la station (Raspberry Pi + ESP32)
+# HRETH-TECH — station software (Raspberry Pi + ESP32)
 
-Station solaire qui photographie une parcelle de tomates vue d'en haut (~1 m), calcule une carte
-de risque (contrôle de feuille, mesures sans IA, modèle ResNet50 en LiteRT, climat des 24 h),
-envoie le résultat au serveur quand le réseau le permet et prévient l'agriculteur par SMS.
+A solar-powered station that photographs a tomato plot from above (~1 m), builds a risk map
+(leaf check, non-AI measurements, a ResNet50 model running on LiteRT, 24-hour climate), sends the
+result to the server whenever a network is available, and alerts the farmer by SMS.
 
-- **ESP32** : contrôleur matériel, toujours alimenté. Dort, mesure le climat toutes les 15 min,
-  allume le Pi chaque jour à 10:00, pilote les servos, coupe le Pi à la fin.
-- **Raspberry Pi** : le cerveau, allumé quelques minutes par jour. Photo, analyse, envoi, SMS.
+- **ESP32**: hardware controller, always powered. It sleeps, measures the climate every 15 min,
+  powers the Pi on every day at 10:00, drives the servos, and powers the Pi off at the end.
+- **Raspberry Pi**: the brain, powered on a few minutes a day. Photo, analysis, upload, SMS.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `hreth_cycle.py` | **le cycle complet**, lancé par systemd au démarrage : heure → climat (ESP32) → servos → relevés → envoi → buzzer + SMS si rouge → « terminé » → arrêt |
-| `hreth_parcelle.py` | relevé de la parcelle : grille de cases, mesures, modèle, score de risque, carte de chaleur |
-| `hreth_detect.py` | diagnostic d'une feuille isolée + contrôle de feuille |
-| `hreth_envoi.py` | file d'attente SQLite (`captures/file_envoi.db`) et envoi au serveur ; réglages de `station.ini` |
-| `materiel/` | `esp32.py` (liaison série, climat 24 h), `gsm.py` (SMS SIM800L), `buzzer.py`, `horloge.py` |
-| `firmware/hreth_esp32/` | programme de l'ESP32 (voir `firmware/README.md`) |
-| `systemd/hreth-cycle.service` | lance le cycle à chaque démarrage du Pi |
-| `tests/` | 12 tests sans matériel (ESP32 et SIM800L simulés) : `.venv/bin/pytest -q tests` |
-| `tomato_resnet50_v1.tflite`, `labels.txt` | le modèle et l'ordre de ses 4 classes |
-| `station.exemple.ini` | modèle de configuration, à copier en `station.ini` |
-| `installer_venv.sh` | crée l'environnement Python `.venv` sur le Pi |
+| `hreth_cycle.py` | **the full cycle**, started by systemd at boot: time → climate (ESP32) → servos → surveys → upload → buzzer + SMS if red → "done" → shutdown |
+| `hreth_parcelle.py` | plot survey: grid of cells, measurements, model, risk score, heat map |
+| `hreth_detect.py` | diagnosis of a single leaf + leaf check |
+| `hreth_envoi.py` | SQLite upload queue (`captures/file_envoi.db`) and upload to the server; reads `station.ini` |
+| `materiel/` | `esp32.py` (serial link, 24 h climate), `gsm.py` (SIM800L SMS), `buzzer.py`, `horloge.py` |
+| `firmware/hreth_esp32/` | ESP32 firmware (see `firmware/README.md`) |
+| `systemd/hreth-cycle.service` | runs the cycle every time the Pi boots |
+| `tests/` | 12 tests without hardware (ESP32 and SIM800L simulated): `.venv/bin/pytest -q tests` |
+| `tomato_resnet50_v1.tflite`, `labels.txt` | the model and the order of its 4 classes |
+| `station.exemple.ini` | configuration template, to copy to `station.ini` |
+| `installer_venv.sh` | creates the `.venv` Python environment on the Pi |
 
-Pas dans Git (voir `.gitignore`) : `station.ini` (secret), `captures/` (données), `.venv/`.
+Not in Git (see `.gitignore`): `station.ini` (secret), `captures/` (data), `.venv/`.
 
-## Mettre à jour la station
+## Updating the station
 
 ```bash
 cd ~/hreth && git pull
-bash installer_venv.sh          # si requirements.txt a changé (ici : + pyserial, gpiozero)
+bash installer_venv.sh          # if requirements.txt changed (here: + pyserial, gpiozero)
 ```
 
-Comparer `station.exemple.ini` avec votre `station.ini` : de nouvelles sections `[esp32]`, `[cycle]`
-et `[sms]` existent (les valeurs par défaut s'appliquent si elles manquent).
+Compare `station.exemple.ini` with your `station.ini`: new `[esp32]`, `[cycle]` and `[sms]` sections
+exist (default values apply when they are missing).
 
-## Mise en service du cycle automatique (une fois)
+## Enabling the automatic cycle (once)
 
-1. **Liaisons série** dans `/boot/firmware/config.txt`, puis redémarrer :
+1. **Serial ports** in `/boot/firmware/config.txt`, then reboot:
    ```text
    enable_uart=1
    dtoverlay=uart3
    ```
-   et désactiver la console série (`sudo raspi-config` → *Interface Options* → *Serial Port* :
-   console **non**, port série **oui**). Vérifier le nom du port de l'ESP32 : `ls -l /dev/ttyAMA*`,
-   et le reporter dans `[esp32] port` si ce n'est pas `/dev/ttyAMA3`.
-2. **Câblage** ESP32 ↔ Pi : GPIO17 (ESP32 TX) → GPIO5 du Pi ; GPIO16 (ESP32 RX) ← GPIO4 du Pi ;
-   GPIO27 (ESP32) ← GPIO17 du Pi (« terminé ») ; **masse commune**. Voir le document d'architecture.
-3. **Arrêt sans mot de passe** pour l'utilisateur `hr` (le cycle éteint le Pi) :
+   and disable the serial console (`sudo raspi-config` → *Interface Options* → *Serial Port*:
+   console **no**, serial port **yes**). Check the name of the ESP32 port with `ls -l /dev/ttyAMA*`
+   and put it in `[esp32] port` if it is not `/dev/ttyAMA3`.
+2. **Wiring** ESP32 ↔ Pi: GPIO17 (ESP32 TX) → Pi GPIO5; GPIO16 (ESP32 RX) ← Pi GPIO4;
+   GPIO27 (ESP32) ← Pi GPIO17 ("done" line); **common ground**. See the architecture document.
+3. **Password-less shutdown** for the `hr` user (the cycle powers the Pi off):
    ```bash
    echo 'hr ALL=(root) NOPASSWD: /usr/sbin/shutdown' | sudo tee /etc/sudoers.d/hreth-shutdown
    sudo chmod 440 /etc/sudoers.d/hreth-shutdown
    ```
-4. **Service** :
+4. **Service**:
    ```bash
    sudo cp systemd/hreth-cycle.service /etc/systemd/system/
    sudo systemctl daemon-reload && sudo systemctl enable hreth-cycle.service
    ```
-5. Pendant la mise au point, garder `eteindre = non` dans `[cycle]` ; passer à `oui` sur le terrain.
+5. While tuning, keep `eteindre = non` in `[cycle]`; switch to `oui` in the field.
 
-## Utilisation à la main
+## Manual use
 
 ```bash
-.venv/bin/python hreth_cycle.py --ne-pas-eteindre                 # un cycle complet, Pi laissé allumé
-.venv/bin/python hreth_cycle.py --image essai.jpg --sans-esp32 --sans-sms --ne-pas-eteindre
-.venv/bin/python hreth_parcelle.py --envoyer                       # un relevé seul + envoi
-.venv/bin/python hreth_envoi.py etat                               # file d'attente
-journalctl -u hreth-cycle -n 50                                    # le dernier cycle automatique
+.venv/bin/python hreth_cycle.py --ne-pas-eteindre                 # one full cycle, Pi left on
+.venv/bin/python hreth_cycle.py --image test.jpg --sans-esp32 --sans-sms --ne-pas-eteindre
+.venv/bin/python hreth_parcelle.py --envoyer                       # a single survey + upload
+.venv/bin/python hreth_envoi.py etat                               # upload queue
+journalctl -u hreth-cycle -n 50                                    # the last automatic cycle
 ```
 
-Chaque cycle laisse une ligne de bilan dans `captures/cycles.jsonl` (relevés, climat, envoi, SMS,
-erreurs) et le détail dans `captures/hreth.log`. Le climat reçu de l'ESP32 s'accumule dans
+Each cycle writes a summary line to `captures/cycles.jsonl` (surveys, climate, upload, SMS, errors)
+and details to `captures/hreth.log`. The climate received from the ESP32 accumulates in
 `captures/meteo.csv`.
 
-Le format d'envoi vers le serveur est décrit dans `API_ENVOI.md`, dans le dépôt du serveur
-(`hreth-serveur`). Le relevé contient en plus, dans `meteo`, `heures_humides_24h`, `t_min_24h`,
-`t_max_24h` et `mesures_24h` : les serveurs actuels les acceptent (champs ignorés) en attendant
-de les enregistrer.
+The upload format is described in `API_ENVOI.md`, in the server repository (`hreth-serveur`).
+Surveys also carry, in `meteo`, `heures_humides_24h`, `t_min_24h`, `t_max_24h` and `mesures_24h`:
+the current servers accept them (ignored fields) until they store them.
