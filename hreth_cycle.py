@@ -158,7 +158,7 @@ def executer_cycle(config, esp=None, gsm=None, image=None, photographe=None, son
     bilan["envoi"] = etape("envoi", hreth_envoi.envoyer, float(cyc["delai_envoi_s"]), config)
 
     # 5. Alerte locale : buzzer + SMS si une parcelle est rouge
-    rouges = [x for x in bilan["releves"] if x["niveau"] == "rouge"]
+    rouges = [x for x in bilan["releves"] if x["niveau"] == "rouge" and x["exploitable"]]
     if rouges:
         etape("buzzer", sonner or buzzer.sonner)
         numeros = [n.strip() for n in config["sms"]["numeros"].split(",") if n.strip()]

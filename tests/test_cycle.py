@@ -87,3 +87,18 @@ def test_sans_numero_pas_de_sms(config, parcelle_jaunie):
     config["sms"]["numeros"] = ""
     bilan, _ = lancer(config, FauxESP32(), FauxGSM(), parcelle_jaunie)
     assert bilan["sms"] == "aucun numéro dans station.ini"
+
+
+def test_photo_inexploitable_sans_niveau_ni_alerte(config, tmp_path):
+    """Photo de nuit avec un peu de feuillage jaune : aucun score, aucun niveau, ni buzzer ni SMS."""
+    import numpy as np
+    from PIL import Image
+    a = np.full((896, 1120, 3), (12, 10, 8), np.float32)
+    a[300:420, 400:560] = (60, 62, 25)                    # une tache jaunâtre très sombre
+    chemin = tmp_path / "nuit.jpg"
+    Image.fromarray(a.astype("uint8")).save(chemin)
+    gsm, bips = FauxGSM(), []
+    bilan = hreth_cycle.executer_cycle(config, esp=FauxESP32(), gsm=gsm, image=str(chemin),
+                                       sonner=lambda: bips.append(1), termine_fil=lambda: None, eteindre=False)
+    assert all(not r["exploitable"] and r["niveau"] is None and r["score_max"] is None for r in bilan["releves"])
+    assert gsm.sms == [] and bips == [] and bilan["sms"] is None

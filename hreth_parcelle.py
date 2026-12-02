@@ -256,7 +256,10 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
                                  "p_maladie": None if p_mal is None else round(p_mal, 3),
                                  "statut": "incertain" if conf < seuil else
                                            "sain" if classe == "Tomato_healthy" else "maladie"})
-                case["score"] = score_case(case["p_maladie"], pj, degradation, climat)
+                # Photo inexploitable (nuit, flou, pas assez de vegetal) : mesures gardees pour
+                # l'analyse, mais aucun score, donc aucun niveau ni alerte.
+                if feuille_ok:
+                    case["score"] = score_case(case["p_maladie"], pj, degradation, climat)
             cases.append(case)
 
     notes = [c for c in cases if c["score"] is not None]
