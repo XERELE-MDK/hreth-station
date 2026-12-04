@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""HRETH-TECH - agent de pilotage en direct (appelé uniquement par le serveur Django).
+
+Rôle : seul « propriétaire » de la caméra quand le site l'utilise ; flux vidéo MJPEG, analyse
+en temps réel du carré central, photo + relevé, analyse d'une image envoyée, liste FERMÉE
+d'actions (aucune commande shell libre).
+
+Sécurité :
+  - chaque requête est signée par le serveur : en-têtes X-HRETH-Horodatage (secondes Unix) et
+    X-HRETH-Signature = HMAC-SHA256(secret, "MÉTHODE\\nCHEMIN?REQUÊTE\\nHORODATAGE\\nSHA256(CORPS)") ;
+    refus au-delà de 30 s d'écart (pas de rejeu) ; le secret ne circule jamais ;
+  - seules les adresses de [agent] autorises peuvent se connecter (pas de pare-feu sur le Pi).
+
+Caméra : ouverte à la demande, libérée après 30 s sans spectateur. Si le cycle automatique a
+besoin de la caméra (fichier captures/camera.demande, créé par hreth_detect.photographier),
+l'agent la libère aussitôt : le cycle passe en premier.
+
+  python3 hreth_agent.py                   # réglages : section [agent] de station.ini
+"""
+import base64
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from PIL import Image, UnidentifiedImageError
+
+import hreth_envoi
+
+ICI = os.path.dirname(os.path.abspath(__file__))
+journal = logging.getLogger("hreth.agent")
+ECART_MAX_S = 30
+CORPS_MAX = 10 * 1024 * 1024                 # 10 Mo : image envoyée depuis le site
+INACTIVITE_S = 30                            # caméra libérée après 30 s sans spectateur
+
+
+# ------------------------------------------------------------------ signature (même calcul côté Django)
+def signature(secret: str, methode: str, chemin: str, horodatage: str, corps: bytes) -> str:
+    message = f"{methode.upper()}\n{chemin}\n{horodatage}\n{hashlib.sha256(corps).hexdigest()}"
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+# ------------------------------------------------------------------ caméra
+class CameraOccupee(Exception):
+    pass
+
+
+class CameraPi:
+    """Picamera2 en mode vidéo 640×480 ; photo pleine résolution à la demande."""
+
+    def __init__(self):
+        from picamera2 import Picamera2
+        self.cam = Picamera2()
+        self.video = self.cam.create_video_configuration(main={"size": (640, 480), "format": "RGB888"})
+        self.photo_conf = self.cam.create_still_configuration()
+        self.cam.configure(self.video)
+        self.cam.start()
+        time.sleep(1)
+
+    def image(self) -> Image.Image:
+        # « RGB888 » de Picamera2 range les octets en B, G, R : on remet dans l'ordre R, G, B.
+        return Image.fromarray(self.cam.capture_array()[..., ::-1])
+
+    def photo(self, chemin: str) -> str:
+        self.cam.switch_mode_and_capture_file(self.photo_conf, chemin)
+        return chemin
+
+    def fermer(self):
+        try:
+            self.cam.stop()
+            self.cam.close()
+        except Exception:
+            pass
+
+
+class GestionCamera:
+    """Ouvre la caméra quand on en a besoin, partage la dernière image, la libère si personne ne
+    regarde ou si le cycle automatique la réclame."""
+
+    def __init__(self, dossier: str, fabrique=CameraPi, images_par_seconde=5):
+        self.dossier = dossier
+        self.fabrique = fabrique
+        self.periode = 1 / max(1, images_par_seconde)
+        self.verrou = threading.Lock()
+        self.cam = None
+        self.derniere_image = None          # PIL
+        self.dernier_jpeg = None             # octets
+        self.derniere_demande = 0.0
+        self.fil = None
+        self.erreur = None
+
+    @property
+    def demande_cycle(self) -> str:
+        return os.path.join(self.dossier, "camera.demande")
+
+    def cycle_prioritaire(self) -> bool:
+        return os.path.exists(self.demande_cycle)
+
+    def _ouvrir(self):
+        if self.cycle_prioritaire():
+            raise CameraOccupee("cycle automatique en cours : la caméra est à lui")
+        if self.cam is None:
+            self.cam = self.fabrique()
+            self.fil = threading.Thread(target=self._capturer, daemon=True)
+            self.fil.start()
+
+    def _fermer(self):
+        if self.cam is not None:
+            self.cam.fermer()
+            self.cam = None
+            self.derniere_image = self.dernier_jpeg = None
+
+    def _capturer(self):
+        while True:
+            with self.verrou:
+                if self.cam is None:
+                    return
+                if self.cycle_prioritaire() or time.monotonic() - self.derniere_demande > INACTIVITE_S:
+                    journal.info("caméra libérée (%s)", "cycle prioritaire" if self.cycle_prioritaire() else "inactivité")
+                    self._fermer()
+                    return
+                try:
+                    img = self.cam.image()
+                    tampon = io.BytesIO()
+                    img.save(tampon, "JPEG", quality=70)
+                    self.derniere_image, self.dernier_jpeg, self.erreur = img, tampon.getvalue(), None
+                except Exception as e:           # une image ratée n'arrête pas le flux
+                    self.erreur = str(e)
+            time.sleep(self.periode)
+
+    def image(self, attente_s=5.0):
+        """Dernière image (PIL, JPEG) ; ouvre la caméra si besoin."""
+        with self.verrou:
+            self.derniere_demande = time.monotonic()
+            self._ouvrir()
+        fin = time.monotonic() + attente_s
+        while self.dernier_jpeg is None and time.monotonic() < fin:
+            time.sleep(0.05)
+        if self.dernier_jpeg is None:
+            raise CameraOccupee(self.erreur or "la caméra ne donne pas d'image")
+        return self.derniere_image, self.dernier_jpeg
+
+    def photo(self, chemin: str) -> str:
+        with self.verrou:
+            self.derniere_demande = time.monotonic()
+            self._ouvrir()
+            return self.cam.photo(chemin)
+
+    def etat(self) -> dict:
+        return {"ouverte": self.cam is not None, "cycle_prioritaire": self.cycle_prioritaire(), "erreur": self.erreur}
+
+
+# ------------------------------------------------------------------ analyse
+class Analyseur:
+    """Le modèle de feuille, chargé une seule fois ; une analyse à la fois."""
+
+    def __init__(self, modele=None, etiquettes=None, threads=2):
+        self.modele = modele or os.path.join(ICI, "tomato_resnet50_v1.tflite")
+        self.etiquettes = etiquettes or os.path.join(ICI, "labels.txt")
+        self.threads = threads
+        self.verrou = threading.Lock()
+        self.it = None
+
+    def _charger(self):
+        from hreth_detect import Interpreter
+        self.it = Interpreter(model_path=self.modele, num_threads=self.threads)
+        self.it.allocate_tensors()
+        self.noms = [l.strip() for l in open(self.etiquettes, encoding="utf-8") if l.strip()]
+
+    def feuille(self, img: Image.Image, recadrage=0.6, seuil=0.70) -> dict:
+        """Analyse du carré central : contrôle de feuille, puis modèle si la feuille est exploitable."""
+        from hreth_detect import NOMS_FR, verifier_feuille, vers_tenseur
+        debut = time.perf_counter()
+        l, h = img.size
+        cote = int(min(l, h) * recadrage)
+        g, hh = (l - cote) // 2, (h - cote) // 2
+        carre = img.crop((g, hh, g + cote, hh + cote))
+        ok, raison, mesures = verifier_feuille(carre)
+        res = {"feuille": ok, "raison": raison or None, "controle": mesures,
+               "cadre": {"x": g / l, "y": hh / h, "largeur": cote / l, "hauteur": cote / h},
+               "classe": None, "nom": None, "confiance": None, "statut": "pas_de_feuille", "probas": {}}
+        if ok:
+            with self.verrou:
+                if self.it is None:
+                    self._charger()
+                e, s = self.it.get_input_details()[0], self.it.get_output_details()[0]
+                self.it.set_tensor(e["index"], vers_tenseur(carre))
+                self.it.invoke()
+                p = self.it.get_tensor(s["index"])[0]
+            k = int(p.argmax())
+            classe = self.noms[k]
+            res.update(classe=classe, nom=NOMS_FR.get(classe, classe), confiance=round(float(p[k]), 3),
+                       probas={n: round(float(v), 3) for n, v in zip(self.noms, p)},
+                       statut="incertain" if p[k] < seuil else ("sain" if classe == "Tomato_healthy" else "maladie"))
+        res["duree_ms"] = round(1000 * (time.perf_counter() - debut))
+        return res
+
+
+def releve_parcelle(chemin_image: str, dossier: str, envoyer: bool, position=None) -> dict:
+    """Relevé complet (grille, score, carte de chaleur). Sans envoi, tout se passe dans un dossier
+    temporaire, effacé ensuite : une photo d'essai ne fausse pas l'historique de la parcelle."""
+    import hreth_parcelle
+    temp = None if envoyer else tempfile.mkdtemp(prefix="hreth_direct_")
+    try:
+        r = hreth_parcelle.faire_releve(position=position, image=chemin_image,
+                                        dossier=dossier if envoyer else temp, mettre_en_file=envoyer)
+        carte = open(r["carte"], "rb").read()
+        envoi = hreth_envoi.envoyer(60) if envoyer else None
+    finally:
+        if temp:
+            shutil.rmtree(temp, ignore_errors=True)
+    rel = r["releve"]
+    return {"releve": {k: rel[k] for k in ("id", "horodatage", "position", "controle", "meteo", "resume", "grille")},
+            "carte_jpeg": base64.b64encode(carte).decode(), "envoi": envoi}
+
+
+# ------------------------------------------------------------------ actions (liste fermée)
+def _executer(cmd, delai):
+    p = subprocess.run(cmd, cwd=ICI, capture_output=True, text=True, timeout=delai)
+    sortie = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip()
+    if p.returncode != 0:
+        raise RuntimeError(sortie[-4000:] or f"code de sortie {p.returncode}")
+    return sortie
+
+
+def _queue(chemin, n=50):
+    try:
+        return "".join(open(chemin, encoding="utf-8", errors="replace").readlines()[-n:]).strip() or "(vide)"
+    except OSError:
+        return "(fichier absent)"
+
+
+def action_etat_pi(ctx):
+    def lire(c, d=""):
+        try:
+            return open(c).read().strip()
+        except OSError:
+            return d
+    temp = int(lire("/sys/class/thermal/thermal_zone0/temp", "0")) / 1000
+    disque = shutil.disk_usage("/")
+    mem = dict(l.split(":", 1) for l in lire("/proc/meminfo").splitlines() if ":" in l)
+    dispo = int(mem.get("MemAvailable", "0 kB").split()[0]) // 1024
+    allume = float(lire("/proc/uptime", "0").split()[0])
+    return (f"Température du processeur : {temp:.1f} °C\n"
+            f"Disque : {disque.free // 2**30} Go libres sur {disque.total // 2**30} Go\n"
+            f"Mémoire disponible : {dispo} Mo\n"
+            f"Allumé depuis : {int(allume // 3600)} h {int(allume % 3600 // 60)} min\n"
+            f"Adresses : {_executer(['hostname', '-I'], 5)}")
+
+
+def action_climat(ctx):
+    from materiel import climat
+    m = climat.lire_dht()
+    return f"Température : {m['temperature_c']} °C\nHumidité : {m['humidite_pct']} %"
+
+
+def _esp32(ctx):
+    from materiel.esp32 import ESP32
+    c = ctx["config"]["esp32"]
+    return ESP32(c["port"], int(c["vitesse"]))
+
+
+def action_esp32_bonjour(ctx):
+    esp = _esp32(ctx)
+    try:
+        return json.dumps(esp.bonjour(), ensure_ascii=False, indent=1)
+    finally:
+        esp.fermer()
+
+
+def action_esp32_meteo(ctx):
+    from materiel.esp32 import resume_climat
+    esp = _esp32(ctx)
+    try:
+        r = resume_climat(esp.meteo(), datetime.now().astimezone())
+    finally:
+        esp.fermer()
+    r.pop("mesures", None)
+    return json.dumps(r, ensure_ascii=False, indent=1)
+
+
+def _viser(nom):
+    def action(ctx):
+        from hreth_cycle import lire_positions
+        positions = {n: (p, t) for n, p, t in lire_positions(ctx["config"]["cycle"]["positions"])}
+        if nom not in positions:
+            raise RuntimeError(f"position {nom} absente de [cycle] positions dans station.ini")
+        esp = _esp32(ctx)
+        try:
+            return json.dumps(esp.servo(*positions[nom]), ensure_ascii=False)
+        finally:
+            esp.fermer()
+    return action
+
+
+def action_buzzer(ctx):
+    from materiel import buzzer
+    return "trois bips" if buzzer.sonner(1.5) else "gpiozero absent : buzzer non actionné"
+
+
+def action_releve_envoi(ctx):
+    chemin = os.path.join(tempfile.mkdtemp(prefix="hreth_photo_"), "photo.jpg")
+    ctx["camera"].photo(chemin)
+    r = releve_parcelle(chemin, ctx["dossier"], envoyer=True, position="pos0")
+    res = r["releve"]["resume"]
+    return f"Relevé {r['releve']['id']} : niveau {res['niveau']}, score max {res['score_max']}\nEnvoi : {r['envoi']}"
+
+
+def action_sms_test(ctx):
+    from materiel.gsm import GSM
+    c = ctx["config"]["sms"]
+    numeros = [n.strip() for n in c["numeros"].split(",") if n.strip()]
+    if not numeros:
+        raise RuntimeError("aucun numéro dans [sms] numeros")
+    g = GSM(c["port"], int(c["vitesse"]))
+    try:
+        g.envoyer_sms(numeros[0], "HRETH : SMS de test depuis le site.")
+    finally:
+        g.fermer()
+    return f"SMS de test envoyé à {numeros[0]}"
+
+
+PY = sys.executable
+ACTIONS = {
+    # nom : (libellé, groupe, confirmation obligatoire, délai max en s, fonction)
+    "etat_pi": ("État du Pi", "État", False, 10, action_etat_pi),
+    "camera": ("Caméra détectée", "État", False, 15, lambda c: _executer(["rpicam-hello", "--list-cameras"], 15)),
+    "file_envoi": ("File d'envoi", "État", False, 10, lambda c: json.dumps(hreth_envoi.etat(), ensure_ascii=False)),
+    "dernier_cycle": ("Dernier cycle", "État", False, 5, lambda c: _queue(os.path.join(c["dossier"], "cycles.jsonl"), 1)),
+    "journal": ("Journal (50 lignes)", "État", False, 5, lambda c: _queue(os.path.join(c["dossier"], "hreth.log"))),
+    "climat": ("Climat (DHT22)", "État", False, 15, action_climat),
+    "releve_envoi": ("Relevé + envoi", "Station", False, 180, action_releve_envoi),
+    "cycle_complet": ("Cycle complet", "Station", False, 420,
+                      lambda c: _executer([PY, "hreth_cycle.py", "--ne-pas-eteindre"], 420)[-4000:]),
+    "renvoyer_file": ("Renvoyer la file", "Station", False, 150,
+                      lambda c: json.dumps(hreth_envoi.envoyer(120), ensure_ascii=False)),
+    "tests": ("Lancer les tests", "Station", False, 180,
+              lambda c: _executer([PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"], 180)[-3000:]),
+    "esp32_bonjour": ("ESP32 : bonjour", "ESP32", False, 15, action_esp32_bonjour),
+    "esp32_meteo": ("ESP32 : météo 24 h", "ESP32", False, 20, action_esp32_meteo),
+    "viser_pos0": ("Viser pos0", "ESP32", False, 20, _viser("pos0")),
+    "viser_pos1": ("Viser pos1", "ESP32", False, 20, _viser("pos1")),
+    "viser_pos2": ("Viser pos2", "ESP32", False, 20, _viser("pos2")),
+    "buzzer": ("Test buzzer", "ESP32", False, 10, action_buzzer),
+    "git_pull": ("Mettre à jour le code", "Maintenance", True, 120, lambda c: _executer(["git", "pull", "--ff-only"], 120)),
+    "sms_test": ("SMS de test", "Maintenance", True, 60, action_sms_test),
+    "redemarrer": ("Redémarrer le Pi", "Alimentation", True, 10,
+                   lambda c: _executer(["sudo", "-n", "shutdown", "-r", "+0"], 10) or "redémarrage demandé"),
+    "eteindre": ("Éteindre le Pi", "Alimentation", True, 10,
+                 lambda c: _executer(["sudo", "-n", "shutdown", "-h", "+0"], 10) or "arrêt demandé"),
+}
+
+
+# ------------------------------------------------------------------ serveur HTTP
+class Agent(BaseHTTPRequestHandler):
+    server_version = "hreth-agent/1.0"
+    ctx: dict = {}
+
+    def log_message(self, fmt, *args):
+        journal.info("%s %s", self.client_address[0], fmt % args)
+
+    # -- réponses
+    def _json(self, code, donnees):
+        corps = json.dumps(donnees, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(corps)))
+        self.end_headers()
+        self.wfile.write(corps)
+
+    def _erreur(self, code, message):
+        self._json(code, {"erreur": message})
+
+    # -- contrôle d'accès
+    def _autoriser(self, corps: bytes) -> bool:
+        c = self.ctx
+        if self.client_address[0] not in c["autorises"]:
+            self._erreur(403, "adresse non autorisée")
+            return False
+        ts = self.headers.get("X-HRETH-Horodatage", "")
+        sig = self.headers.get("X-HRETH-Signature", "")
+        try:
+            ecart = abs(time.time() - int(ts))
+        except ValueError:
+            ecart = None
+        if not c["secret"] or ecart is None or ecart > ECART_MAX_S or not hmac.compare_digest(
+                sig, signature(c["secret"], self.command, self.path, ts, corps)):
+            self._erreur(401, "signature absente, invalide ou trop ancienne")
+            return False
+        return True
+
+    def _corps(self) -> bytes | None:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > CORPS_MAX:
+            self._erreur(413, "corps trop gros (10 Mo au plus)")
+            return None
+        return self.rfile.read(n) if n else b""
+
+    # -- routes
+    def do_GET(self):
+        if not self._autoriser(b""):
+            return
+        url = urlparse(self.path)
+        q = parse_qs(url.query)
+        cam = self.ctx["camera"]
+        try:
+            if url.path == "/etat":
+                return self._json(200, {"en_ligne": True, "station": self.ctx["config"]["station"]["nom"],
+                                        "heure": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                        "camera": cam.etat(), "temperature_cpu": _temperature_cpu()})
+            if url.path == "/instantane":
+                _, jpeg = cam.image()
+                return self._jpeg(_reduire(jpeg, q))
+            if url.path == "/flux":
+                return self._flux(q)
+            if url.path == "/analyse":
+                img, _ = cam.image()
+                return self._json(200, self.ctx["analyseur"].feuille(img))
+            if url.path == "/actions":
+                return self._json(200, [{"nom": n, "libelle": a[0], "groupe": a[1], "confirmation": a[2],
+                                         "delai_s": a[3]} for n, a in ACTIONS.items()])
+            return self._erreur(404, "route inconnue")
+        except CameraOccupee as e:
+            return self._erreur(409, str(e))
+
+    def do_POST(self):
+        corps = self._corps()
+        if corps is None or not self._autoriser(corps):
+            return
+        url = urlparse(self.path)
+        q = parse_qs(url.query)
+        try:
+            if url.path == "/photo":
+                chemin = os.path.join(tempfile.mkdtemp(prefix="hreth_photo_"), "photo.jpg")
+                self.ctx["camera"].photo(chemin)
+                envoyer = q.get("envoyer", ["0"])[0] == "1"
+                return self._json(200, releve_parcelle(chemin, self.ctx["dossier"], envoyer,
+                                                       q.get("position", ["pos0"])[0]))
+            if url.path == "/image":
+                try:
+                    img = Image.open(io.BytesIO(corps))
+                    img.verify()
+                    img = Image.open(io.BytesIO(corps)).convert("RGB")
+                except (UnidentifiedImageError, OSError):
+                    return self._erreur(400, "ce fichier n'est pas une image lisible (JPEG ou PNG)")
+                if q.get("mode", ["feuille"])[0] == "parcelle":
+                    chemin = os.path.join(tempfile.mkdtemp(prefix="hreth_image_"), "image.jpg")
+                    img.save(chemin, "JPEG", quality=92)
+                    return self._json(200, releve_parcelle(chemin, self.ctx["dossier"], envoyer=False))
+                return self._json(200, self.ctx["analyseur"].feuille(img, recadrage=1.0))
+            if url.path.startswith("/actions/"):
+                return self._action(url.path.split("/", 2)[2], q)
+            return self._erreur(404, "route inconnue")
+        except CameraOccupee as e:
+            return self._erreur(409, str(e))
+        except Exception as e:
+            journal.exception("échec %s", url.path)
+            return self._erreur(500, str(e))
+
+    def _action(self, nom, q):
+        if nom not in ACTIONS:
+            return self._erreur(404, f"action inconnue : {nom}")
+        libelle, _, confirmation, delai, fonction = ACTIONS[nom]
+        if confirmation and q.get("confirmation", ["0"])[0] != "1":
+            return self._erreur(409, f"« {libelle} » demande une confirmation")
+        debut = time.perf_counter()
+        try:
+            sortie, ok = fonction(self.ctx), True
+        except subprocess.TimeoutExpired:
+            sortie, ok = f"délai dépassé ({delai} s)", False
+        except Exception as e:
+            sortie, ok = str(e), False
+        return self._json(200, {"action": nom, "ok": ok, "sortie": str(sortie)[-8000:],
+                                "duree_ms": round(1000 * (time.perf_counter() - debut))})
+
+    def _jpeg(self, octets):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(octets)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(octets)
+
+    def _flux(self, q):
+        """MJPEG : une image après l'autre, tant que le navigateur reste connecté (2 min au plus)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=hrethimage")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        cam, fin = self.ctx["camera"], time.monotonic() + float(q.get("duree", ["120"])[0])
+        periode = 0.5 if q.get("qualite", ["normale"])[0] == "basse" else cam.periode
+        try:
+            while time.monotonic() < fin:
+                _, jpeg = cam.image()
+                jpeg = _reduire(jpeg, q)
+                self.wfile.write(b"--hrethimage\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                 + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+                time.sleep(periode)
+        except (BrokenPipeError, ConnectionResetError, CameraOccupee):
+            pass
+
+
+def _reduire(jpeg: bytes, q) -> bytes:
+    if q.get("qualite", ["normale"])[0] != "basse":
+        return jpeg
+    img = Image.open(io.BytesIO(jpeg))
+    img.thumbnail((320, 240))
+    t = io.BytesIO()
+    img.save(t, "JPEG", quality=60)
+    return t.getvalue()
+
+
+def _temperature_cpu():
+    try:
+        return round(int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000, 1)
+    except (OSError, ValueError):
+        return None
+
+
+def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None):
+    a = config["agent"]
+    dossier = config["stockage"]["dossier"]
+    os.makedirs(dossier, exist_ok=True)
+    Agent.ctx = {
+        "config": config, "dossier": dossier, "secret": a.get("secret", ""),
+        "autorises": {x.strip() for x in a.get("autorises", "").split(",") if x.strip()},
+        "camera": camera or GestionCamera(dossier, images_par_seconde=int(a.get("images_par_seconde", "5"))),
+        "analyseur": analyseur or Analyseur(),
+    }
+    return ThreadingHTTPServer((hote, int(port if port is not None else a.get("port", "8765"))), Agent)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    config = hreth_envoi.lire_config()
+    if not config["agent"].get("secret"):
+        raise SystemExit("[agent] secret vide dans station.ini : le donner avec « manage.py configurer_agent »")
+    serveur = creer_serveur(config)
+    journal.info("agent prêt sur le port %s (adresses autorisées : %s)", serveur.server_address[1],
+                 ", ".join(sorted(Agent.ctx["autorises"])))
+    serveur.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

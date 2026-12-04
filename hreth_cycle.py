@@ -27,7 +27,7 @@ from datetime import datetime
 
 import hreth_envoi
 import hreth_parcelle
-from materiel import buzzer, horloge
+from materiel import buzzer, climat as capteur_climat, horloge
 from materiel.esp32 import ESP32, resume_climat, signal_termine
 from materiel.gsm import GSM, texte_gsm
 
@@ -99,7 +99,7 @@ def message_alerte(station: str, releve: dict) -> str:
 
 
 def executer_cycle(config, esp=None, gsm=None, image=None, photographe=None, sonner=None,
-                   termine_fil=None, eteindre=None, sans_modele=None) -> dict:
+                   termine_fil=None, eteindre=None, sans_modele=None, lire_climat_gpio=None) -> dict:
     """Le cycle, avec le matériel injectable (les tests passent des faux)."""
     dossier = config["stockage"]["dossier"]
     os.makedirs(dossier, exist_ok=True)
@@ -136,6 +136,13 @@ def executer_cycle(config, esp=None, gsm=None, image=None, photographe=None, son
             climat = resume_climat(reponse, maintenant)
             etape("meteo.csv", enregistrer_meteo, dossier, climat["mesures"])
             bilan["climat"] = {k: v for k, v in climat.items() if k != "mesures"}
+    # Capteur DHT22 branché directement sur le Pi (GPIO4) : une mesure au moment du cycle
+    source = config["climat"].get("source", "gpio") if "climat" in config else "gpio"
+    if climat is None and source == "gpio":
+        mesure = etape("climat DHT22 (GPIO)", lire_climat_gpio or capteur_climat.lire_dht)
+        if mesure:
+            climat = {**mesure, "mesures": []}
+            bilan["climat"] = dict(mesure)
 
     # 3. Un relevé par position de la caméra
     complets = {}                                   # position -> relevé complet (pour le SMS)

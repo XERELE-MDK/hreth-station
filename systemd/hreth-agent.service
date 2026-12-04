@@ -1,0 +1,18 @@
+# HRETH-TECH - agent de pilotage en direct (caméra, analyse, boutons du site).
+# Installation, sur le Pi, une fois [agent] rempli dans station.ini (actif, secret, autorises) :
+#   sudo cp systemd/hreth-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hreth-agent.service
+[Unit]
+Description=HRETH-TECH - agent de pilotage en direct
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=hr
+WorkingDirectory=/home/hr/hreth
+ExecStart=/home/hr/hreth/.venv/bin/python /home/hr/hreth/hreth_agent.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

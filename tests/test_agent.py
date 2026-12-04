@@ -1,0 +1,208 @@
+"""Agent de pilotage (hreth_agent.py) avec une fausse caméra, et capteur DHT22 (materiel/climat.py)."""
+import io
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+import pytest
+from PIL import Image
+
+import hreth_agent
+from conftest import FauxESP32, FauxGSM, image_parcelle
+from materiel import climat
+
+SECRET = "secret-de-test-tres-long-0123456789"
+
+
+class FausseCamera:
+    """Remplace CameraPi : une feuille verte au centre sur un fond brun."""
+
+    def __init__(self):
+        self.ferme = False
+
+    def image(self):
+        a = np.ones((480, 640, 3), np.float32) * (120, 90, 60)
+        a[90:390, 170:470] = (60, 140, 50)                                 # la « feuille » au centre
+        a += np.random.default_rng(0).normal(0, 22, a.shape)              # grain, comme une vraie photo
+        return Image.fromarray(np.clip(a, 0, 255).astype("uint8"))
+
+    def photo(self, chemin):
+        image_parcelle(chemin, (60, 135, 45))
+        return chemin
+
+    def fermer(self):
+        self.ferme = True
+
+
+@pytest.fixture
+def agent(config, tmp_path):
+    config["agent"]["secret"] = SECRET
+    config["agent"]["autorises"] = "127.0.0.1"
+    dossier = config["stockage"]["dossier"]
+    camera = hreth_agent.GestionCamera(dossier, fabrique=FausseCamera, images_par_seconde=10)
+    serveur = hreth_agent.creer_serveur(config, camera=camera, hote="127.0.0.1", port=0)
+    fil = threading.Thread(target=serveur.serve_forever, daemon=True)
+    fil.start()
+    yield f"http://127.0.0.1:{serveur.server_address[1]}", camera
+    serveur.shutdown()
+    camera._fermer()
+
+
+def appeler(base, methode, chemin, corps=b"", secret=SECRET, decalage=0, signature=None):
+    ts = str(int(time.time()) + decalage)
+    req = urllib.request.Request(base + chemin, data=corps if methode == "POST" else None, method=methode)
+    req.add_header("X-HRETH-Horodatage", ts)
+    req.add_header("X-HRETH-Signature", signature or hreth_agent.signature(secret, methode, chemin, ts, corps))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.headers.get("Content-Type", ""), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type", ""), e.read()
+
+
+def jpeg(couleur=(60, 140, 50), taille=(640, 480)):
+    a = np.ones((taille[1], taille[0], 3), np.float32) * couleur
+    a += np.random.default_rng(1).normal(0, 22, a.shape)
+    t = io.BytesIO()
+    Image.fromarray(np.clip(a, 0, 255).astype("uint8")).save(t, "JPEG")
+    return t.getvalue()
+
+
+# ------------------------------------------------------------------ sécurité
+def test_signature_obligatoire(agent):
+    base, _ = agent
+    assert appeler(base, "GET", "/etat", signature="0" * 64)[0] == 401
+    assert appeler(base, "GET", "/etat", secret="mauvais-secret")[0] == 401
+    assert appeler(base, "GET", "/etat", decalage=-120)[0] == 401          # requête rejouée trop tard
+
+
+def test_signature_couvre_le_chemin_et_le_corps(agent):
+    base, _ = agent
+    ts = str(int(time.time()))
+    sig_etat = hreth_agent.signature(SECRET, "GET", "/etat", ts, b"")
+    req = urllib.request.Request(base + "/actions", method="GET")
+    req.add_header("X-HRETH-Horodatage", ts)
+    req.add_header("X-HRETH-Signature", sig_etat)                          # signature d'une autre route
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    assert e.value.code == 401
+
+
+def test_adresse_non_autorisee(config, tmp_path):
+    config["agent"]["secret"] = SECRET
+    config["agent"]["autorises"] = "10.42.0.1"                            # pas 127.0.0.1
+    serveur = hreth_agent.creer_serveur(config, camera=hreth_agent.GestionCamera(str(tmp_path), FausseCamera),
+                                        hote="127.0.0.1", port=0)
+    threading.Thread(target=serveur.serve_forever, daemon=True).start()
+    try:
+        assert appeler(f"http://127.0.0.1:{serveur.server_address[1]}", "GET", "/etat")[0] == 403
+    finally:
+        serveur.shutdown()
+
+
+# ------------------------------------------------------------------ caméra et analyse
+def test_etat_et_instantane(agent):
+    base, camera = agent
+    code, _, corps = appeler(base, "GET", "/etat")
+    assert code == 200 and json.loads(corps)["station"] == "HRETH-TEST"
+    code, type_, corps = appeler(base, "GET", "/instantane")
+    assert code == 200 and type_ == "image/jpeg" and Image.open(io.BytesIO(corps)).size == (640, 480)
+    code, _, corps = appeler(base, "GET", "/instantane?qualite=basse")
+    assert Image.open(io.BytesIO(corps)).size == (320, 240)
+
+
+def test_flux_mjpeg(agent):
+    base, _ = agent
+    code, type_, corps = appeler(base, "GET", "/flux?duree=1")
+    assert code == 200 and type_.startswith("multipart/x-mixed-replace")
+    assert corps.count(b"--hrethimage") >= 3                                # plusieurs images en 1 s
+
+
+def test_analyse_du_carre_central(agent):
+    base, _ = agent
+    code, _, corps = appeler(base, "GET", "/analyse")
+    r = json.loads(corps)
+    assert code == 200 and r["feuille"] is True
+    assert r["statut"] in ("sain", "maladie", "incertain") and 0 <= r["confiance"] <= 1
+    assert 0 < r["cadre"]["largeur"] < 1
+
+
+def test_cycle_prioritaire_libere_la_camera(agent):
+    base, camera = agent
+    appeler(base, "GET", "/instantane")
+    assert camera.cam is not None
+    open(camera.demande_cycle, "w").close()                                 # le cycle réclame la caméra
+    fin = time.monotonic() + 3
+    while camera.cam is not None and time.monotonic() < fin:
+        time.sleep(0.05)
+    assert camera.cam is None
+    assert appeler(base, "GET", "/instantane")[0] == 409                   # refus tant que le cycle tourne
+
+
+def test_image_envoyee_feuille_et_parcelle(agent):
+    base, _ = agent
+    code, _, corps = appeler(base, "POST", "/image?mode=feuille", jpeg())
+    assert code == 200 and json.loads(corps)["feuille"] is True
+    code, _, corps = appeler(base, "POST", "/image?mode=parcelle", jpeg(taille=(1120, 896)))
+    r = json.loads(corps)
+    assert code == 200 and r["releve"]["grille"]["colonnes"] == 5 and r["carte_jpeg"] and r["envoi"] is None
+    assert appeler(base, "POST", "/image", b"pas une image")[0] == 400
+
+
+def test_photo_sans_envoi_ne_touche_pas_l_historique(agent, config):
+    base, _ = agent
+    code, _, corps = appeler(base, "POST", "/photo?envoyer=0")
+    assert code == 200 and json.loads(corps)["carte_jpeg"]
+    import os
+    assert not os.path.exists(os.path.join(config["stockage"]["dossier"], "parcelle.db"))
+
+
+# ------------------------------------------------------------------ actions
+def test_liste_et_actions(agent):
+    base, _ = agent
+    actions = {a["nom"]: a for a in json.loads(appeler(base, "GET", "/actions")[2])}
+    assert actions["redemarrer"]["confirmation"] is True and actions["etat_pi"]["confirmation"] is False
+    r = json.loads(appeler(base, "POST", "/actions/file_envoi")[2])
+    assert r["ok"] is True and "en_attente" in r["sortie"]
+    assert appeler(base, "POST", "/actions/rm_rf")[0] == 404                     # hors de la liste
+    assert appeler(base, "POST", "/actions/redemarrer")[0] == 409                # confirmation exigée
+
+
+def test_une_action_en_echec_repond_proprement(agent):
+    base, _ = agent
+    r = json.loads(appeler(base, "POST", "/actions/climat")[2])                  # pas de DHT22 sur le PC
+    assert r["ok"] is False and "DHT" in r["sortie"]
+
+
+# ------------------------------------------------------------------ capteur DHT22 (pilote du noyau)
+def faux_capteur(tmp_path, t="23500", h="61200", nom="dht11@4"):
+    d = tmp_path / "iio:device0"
+    d.mkdir()
+    (d / "name").write_text(nom + "\n")
+    (d / "in_temp_input").write_text(t)
+    (d / "in_humidityrelative_input").write_text(h)
+    return tmp_path
+
+
+def test_lecture_dht(tmp_path):
+    assert climat.lire_dht(faux_capteur(tmp_path)) == {"temperature_c": 23.5, "humidite_pct": 61.2}
+
+
+def test_dht_absent_ou_valeur_absurde(tmp_path):
+    with pytest.raises(climat.ErreurCapteur, match="dtoverlay"):
+        climat.lire_dht(tmp_path)
+    with pytest.raises(climat.ErreurCapteur, match="hors limites"):
+        climat.lire_dht(faux_capteur(tmp_path, h="150000"), essais=1)
+
+
+def test_cycle_utilise_le_dht_si_pas_d_esp32(config, parcelle_verte):
+    import hreth_cycle
+    config["climat"]["source"] = "gpio"
+    bilan = hreth_cycle.executer_cycle(config, esp=None, gsm=FauxGSM(), image=parcelle_verte, sonner=lambda: True,
+                                       termine_fil=lambda: None, eteindre=False,
+                                       lire_climat_gpio=lambda: {"temperature_c": 27.0, "humidite_pct": 81.0})
+    assert bilan["climat"] == {"temperature_c": 27.0, "humidite_pct": 81.0}
+    assert bilan["erreurs"] == []

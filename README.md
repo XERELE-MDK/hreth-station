@@ -14,10 +14,12 @@ result to the server whenever a network is available, and alerts the farmer by S
 | `hreth_parcelle.py` | plot survey: grid of cells, measurements, model, risk score, heat map |
 | `hreth_detect.py` | diagnosis of a single leaf + leaf check |
 | `hreth_envoi.py` | SQLite upload queue (`captures/file_envoi.db`) and upload to the server; reads `station.ini` |
-| `materiel/` | `esp32.py` (serial link, 24 h climate), `gsm.py` (SIM800L SMS), `buzzer.py`, `horloge.py` |
+| `hreth_agent.py` | **live control agent** for the website: MJPEG video, real-time leaf analysis, photo + survey, uploaded-image analysis, fixed list of actions; HMAC-signed requests + address filter; standard library only |
+| `materiel/` | `esp32.py` (serial link, 24 h climate), `climat.py` (DHT22 on the Pi GPIO), `gsm.py` (SIM800L SMS), `buzzer.py`, `horloge.py` |
 | `firmware/hreth_esp32/` | ESP32 firmware (see `firmware/README.md`) |
 | `systemd/hreth-cycle.service` | runs the cycle every time the Pi boots |
-| `tests/` | 12 tests without hardware (ESP32 and SIM800L simulated): `.venv/bin/pytest -q tests` |
+| `systemd/hreth-agent.service` | keeps the live control agent running |
+| `tests/` | 27 tests without hardware (ESP32, SIM800L, camera and DHT22 simulated): `.venv/bin/pytest -q tests` |
 | `tomato_resnet50_v1.tflite`, `labels.txt` | the model and the order of its 4 classes |
 | `station.exemple.ini` | configuration template, to copy to `station.ini` |
 | `installer_venv.sh` | creates the `.venv` Python environment on the Pi |
@@ -57,6 +59,28 @@ exist (default values apply when they are missing).
    sudo systemctl daemon-reload && sudo systemctl enable hreth-cycle.service
    ```
 5. While tuning, keep `eteindre = non` in `[cycle]`; switch to `oui` in the field.
+
+## Climate sensor (DHT22) on the Pi
+
+| DHT22 | Raspberry Pi |
+|---|---|
+| VCC | **pin 1 (3.3 V)** — never pin 2/4 (5 V): the GPIO pins only accept 3.3 V |
+| GND | pin 6 |
+| DATA | pin 7 (GPIO4), with a 10 kΩ resistor between DATA and 3.3 V (often already on modules) |
+
+Add `dtoverlay=dht11,gpiopin=4` to `/boot/firmware/config.txt` (the kernel driver also handles the
+DHT22), reboot, and keep `[climat] source = gpio`. The serial link to the ESP32 therefore uses
+**UART5**: GPIO12 (pin 32, TX) and GPIO13 (pin 33, RX), with `dtoverlay=uart5`.
+
+## Live control from the website
+
+1. On the server: `manage.py configurer_agent HRETH-01 --url http://<pi address>:8765` (prints the secret once).
+2. In `station.ini`, section `[agent]`: `actif = oui`, the `secret`, and `autorises` = the server's address.
+3. `sudo cp systemd/hreth-agent.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now hreth-agent.service`
+4. On the site, team accounts get an « En direct » button on each station page.
+
+The agent opens the camera only while someone watches and releases it after 30 s; the automatic
+cycle always has priority (`captures/camera.demande`).
 
 ## Manual use
 

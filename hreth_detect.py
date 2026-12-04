@@ -47,9 +47,33 @@ NOMS_FR = {
 }
 
 
-def photographier(chemin):
+def _fichier_demande_camera():
+    """captures/camera.demande : signale a l'agent du site (hreth_agent.py) que le cycle veut la
+    camera ; l'agent la libere aussitot (le cycle passe en premier)."""
+    try:
+        import hreth_envoi
+        dossier = hreth_envoi.lire_config()["stockage"]["dossier"]
+    except Exception:
+        dossier = os.path.join(ICI, "captures")
+    os.makedirs(dossier, exist_ok=True)
+    return os.path.join(dossier, "camera.demande")
+
+
+def photographier(chemin, attente_camera_s=20):
     """Prend une photo avec la camera Raspberry Pi et l'enregistre en JPEG.
-    Picamera2 si elle est disponible dans cet environnement Python, sinon la commande rpicam-still."""
+    Si l'agent du site utilise la camera, on la lui reprend (priorite au cycle)."""
+    demande = _fichier_demande_camera()
+    open(demande, "w").close()
+    try:
+        return _photographier(chemin, attente_camera_s)
+    finally:
+        try:
+            os.remove(demande)
+        except OSError:
+            pass
+
+
+def _photographier(chemin, attente_camera_s):
     try:
         from picamera2 import Picamera2
     except ImportError:
@@ -60,7 +84,15 @@ def photographier(chemin):
             raise SystemExit("Ni Picamera2 ni rpicam-still : installer la caméra (voir rpicam-hello --list-cameras).")
         subprocess.run([cmd, "-n", "-t", "2000", "--autofocus-on-capture", "-o", chemin], check=True)
         return chemin
-    cam = Picamera2()
+    fin = time.monotonic() + attente_camera_s
+    while True:                         # l'agent libere la camera en moins d'une seconde
+        try:
+            cam = Picamera2()
+            break
+        except RuntimeError:
+            if time.monotonic() > fin:
+                raise
+            time.sleep(0.5)
     cam.configure(cam.create_still_configuration())
     cam.start()
     time.sleep(2)                       # laisser l'exposition se regler
