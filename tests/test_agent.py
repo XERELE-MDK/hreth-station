@@ -206,3 +206,30 @@ def test_cycle_utilise_le_dht_si_pas_d_esp32(config, parcelle_verte):
                                        lire_climat_gpio=lambda: {"temperature_c": 27.0, "humidite_pct": 81.0})
     assert bilan["climat"] == {"temperature_c": 27.0, "humidite_pct": 81.0}
     assert bilan["erreurs"] == []
+
+
+def test_climat_en_direct_avec_cache(config):
+    config["agent"]["secret"] = SECRET
+    config["agent"]["autorises"] = "127.0.0.1"
+    lectures = []
+
+    def lire():
+        lectures.append(1)
+        return {"temperature_c": 28.3, "humidite_pct": 30.5}
+    serveur = hreth_agent.creer_serveur(config, camera=hreth_agent.GestionCamera(config["stockage"]["dossier"], FausseCamera),
+                                        hote="127.0.0.1", port=0, climat=hreth_agent.Climat(lire))
+    threading.Thread(target=serveur.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{serveur.server_address[1]}"
+    try:
+        r1 = json.loads(appeler(base, "GET", "/climat")[2])
+        r2 = json.loads(appeler(base, "GET", "/climat")[2])
+        assert (r1["temperature_c"], r1["humidite_pct"], r1["source"]) == (28.3, 30.5, "DHT22 (GPIO4)")
+        assert r2 == r1 and len(lectures) == 1                    # 2e appel servi par le cache
+    finally:
+        serveur.shutdown()
+
+
+def test_climat_capteur_absent(agent):
+    base, _ = agent
+    code, _, corps = appeler(base, "GET", "/climat")               # pas de DHT22 sur le PC
+    assert code == 409 and "DHT" in json.loads(corps)["erreur"]

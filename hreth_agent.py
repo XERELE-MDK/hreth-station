@@ -225,6 +225,27 @@ def releve_parcelle(chemin_image: str, dossier: str, envoyer: bool, position=Non
             "carte_jpeg": base64.b64encode(carte).decode(), "envoi": envoi}
 
 
+# ------------------------------------------------------------------ climat (DHT22 sur GPIO4)
+class Climat:
+    """Dernière mesure du DHT22, gardée 10 s : le capteur demande au moins 2 s entre deux lectures,
+    et plusieurs pages ouvertes ne doivent pas le solliciter chacune."""
+
+    def __init__(self, lire=None, duree_cache_s=10):
+        from materiel import climat
+        self.lire = lire or climat.lire_dht
+        self.duree = duree_cache_s
+        self.verrou = threading.Lock()
+        self.derniere, self.quand = None, 0.0
+
+    def mesure(self) -> dict:
+        with self.verrou:
+            if self.derniere is None or time.monotonic() - self.quand > self.duree:
+                self.derniere = {**self.lire(), "source": "DHT22 (GPIO4)",
+                                 "mesure_le": datetime.now().astimezone().isoformat(timespec="seconds")}
+                self.quand = time.monotonic()
+            return dict(self.derniere)
+
+
 # ------------------------------------------------------------------ actions (liste fermée)
 def _executer(cmd, delai):
     p = subprocess.run(cmd, cwd=ICI, capture_output=True, text=True, timeout=delai)
@@ -424,6 +445,12 @@ class Agent(BaseHTTPRequestHandler):
                 return self._jpeg(_reduire(jpeg, q))
             if url.path == "/flux":
                 return self._flux(q)
+            if url.path == "/climat":
+                from materiel.climat import ErreurCapteur
+                try:
+                    return self._json(200, self.ctx["climat"].mesure())
+                except ErreurCapteur as e:
+                    return self._erreur(409, str(e))
             if url.path == "/analyse":
                 img, _ = cam.image()
                 return self._json(200, self.ctx["analyseur"].feuille(img))
@@ -528,7 +555,7 @@ def _temperature_cpu():
         return None
 
 
-def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None):
+def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None, climat=None):
     a = config["agent"]
     dossier = config["stockage"]["dossier"]
     os.makedirs(dossier, exist_ok=True)
@@ -537,6 +564,7 @@ def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None
         "autorises": {x.strip() for x in a.get("autorises", "").split(",") if x.strip()},
         "camera": camera or GestionCamera(dossier, images_par_seconde=int(a.get("images_par_seconde", "5"))),
         "analyseur": analyseur or Analyseur(),
+        "climat": climat or Climat(),
     }
     return ThreadingHTTPServer((hote, int(port if port is not None else a.get("port", "8765"))), Agent)
 
