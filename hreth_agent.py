@@ -207,13 +207,23 @@ class Analyseur:
         return res
 
 
-def releve_parcelle(chemin_image: str, dossier: str, envoyer: bool, position=None) -> dict:
+COTE_MIN_IMAGE = 128                         # en dessous, une image envoyée est trop petite pour une grille
+
+
+def taille_case_pour(largeur: int, hauteur: int) -> int:
+    """Côté de case pour une image envoyée depuis le site : la station utilise 224 px (photo de
+    3280×2464 à 1 m), mais une image d'internet est souvent bien plus petite. On vise environ
+    4 cases sur le petit côté, entre 32 et 224 px (le modèle redimensionne chaque case en 224)."""
+    return max(32, min(224, min(largeur, hauteur) // 4))
+
+
+def releve_parcelle(chemin_image: str, dossier: str, envoyer: bool, position=None, taille=224) -> dict:
     """Relevé complet (grille, score, carte de chaleur). Sans envoi, tout se passe dans un dossier
     temporaire, effacé ensuite : une photo d'essai ne fausse pas l'historique de la parcelle."""
     import hreth_parcelle
     temp = None if envoyer else tempfile.mkdtemp(prefix="hreth_direct_")
     try:
-        r = hreth_parcelle.faire_releve(position=position, image=chemin_image,
+        r = hreth_parcelle.faire_releve(position=position, image=chemin_image, taille=taille,
                                         dossier=dossier if envoyer else temp, mettre_en_file=envoyer)
         carte = open(r["carte"], "rb").read()
         envoi = hreth_envoi.envoyer(60) if envoyer else None
@@ -481,19 +491,25 @@ class Agent(BaseHTTPRequestHandler):
                     img = Image.open(io.BytesIO(corps)).convert("RGB")
                 except (UnidentifiedImageError, OSError):
                     return self._erreur(400, "ce fichier n'est pas une image lisible (JPEG ou PNG)")
+                if min(img.size) < COTE_MIN_IMAGE:
+                    return self._erreur(400, f"image trop petite ({img.size[0]}×{img.size[1]} px) : "
+                                             f"au moins {COTE_MIN_IMAGE} px de côté")
                 if q.get("mode", ["feuille"])[0] == "parcelle":
                     chemin = os.path.join(tempfile.mkdtemp(prefix="hreth_image_"), "image.jpg")
                     img.save(chemin, "JPEG", quality=92)
-                    return self._json(200, releve_parcelle(chemin, self.ctx["dossier"], envoyer=False))
+                    return self._json(200, releve_parcelle(chemin, self.ctx["dossier"], envoyer=False,
+                                                           taille=taille_case_pour(*img.size)))
                 return self._json(200, self.ctx["analyseur"].feuille(img, recadrage=1.0))
             if url.path.startswith("/actions/"):
                 return self._action(url.path.split("/", 2)[2], q)
             return self._erreur(404, "route inconnue")
         except CameraOccupee as e:
             return self._erreur(409, str(e))
-        except Exception as e:
+        except ValueError as e:                  # donnée refusée (image inadaptée…) : message clair
+            return self._erreur(400, str(e))
+        except (Exception, SystemExit) as e:     # jamais de connexion coupée sans réponse
             journal.exception("échec %s", url.path)
-            return self._erreur(500, str(e))
+            return self._erreur(500, f"erreur de l'agent : {e}")
 
     def _action(self, nom, q):
         if nom not in ACTIONS:

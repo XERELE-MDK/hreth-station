@@ -199,7 +199,7 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
     largeur, hauteur = img.size
     lignes, colonnes, ox, oy = grille(largeur, hauteur, taille)
     if lignes == 0 or colonnes == 0:
-        raise SystemExit(f"Image trop petite ({largeur}x{hauteur}) pour des cases de {taille} px")
+        raise ValueError(f"image trop petite ({largeur}x{hauteur}) pour des cases de {taille} px")
     feuille_ok, raison, controle = verifier_feuille(img)       # photo globale : nuit, flou...
     part_veg, vert, part_jaune = mesures_cases(img, lignes, colonnes, ox, oy, taille)
     c24 = {k: v for k, v in (climat_24h or {}).items()
@@ -356,9 +356,12 @@ def main():
     a = p.parse_args()
     quand = datetime.fromisoformat(a.date).astimezone() if a.date else datetime.now().astimezone()
 
-    resultat = faire_releve(a.position, a.image, a.temperature, a.humidite, dossier=a.dossier, quand=quand,
-                            taille=a.taille_case, seuil=a.seuil, max_cases_modele=a.max_cases_modele,
-                            sans_modele=a.sans_modele)
+    try:
+        resultat = faire_releve(a.position, a.image, a.temperature, a.humidite, dossier=a.dossier, quand=quand,
+                                taille=a.taille_case, seuil=a.seuil, max_cases_modele=a.max_cases_modele,
+                                sans_modele=a.sans_modele)
+    except ValueError as e:
+        raise SystemExit(f"Erreur : {e}")
     releve = resultat["releve"]
     r = releve["resume"]
     print(json.dumps({"releve": releve["id"], "exploitable": releve["controle"]["exploitable"],

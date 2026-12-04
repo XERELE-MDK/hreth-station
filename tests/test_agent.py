@@ -233,3 +233,20 @@ def test_climat_capteur_absent(agent):
     base, _ = agent
     code, _, corps = appeler(base, "GET", "/climat")               # pas de DHT22 sur le PC
     assert code == 409 and "DHT" in json.loads(corps)["erreur"]
+
+
+def test_petite_image_en_mode_parcelle(agent):
+    """Une image d'internet de 275 x 183 (plus petite qu'une case de 224 px) : il faut un résultat, pas une
+    connexion coupée."""
+    base, _ = agent
+    code, _, corps = appeler(base, "POST", "/image?mode=parcelle", jpeg(taille=(275, 183)))
+    r = json.loads(corps)
+    assert code == 200, r
+    g = r["releve"]["grille"]
+    assert g["lignes"] >= 3 and g["colonnes"] >= 3 and g["taille_case_px"] < 224
+
+
+def test_image_minuscule_refusee_proprement(agent):
+    base, _ = agent
+    code, _, corps = appeler(base, "POST", "/image?mode=parcelle", jpeg(taille=(40, 30)))
+    assert code == 400 and "petite" in json.loads(corps)["erreur"]
