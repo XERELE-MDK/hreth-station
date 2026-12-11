@@ -20,8 +20,10 @@ result to the server whenever a network is available, and alerts the farmer by S
 | `firmware/hreth_esp32/` | ESP32 firmware (see `firmware/README.md`) |
 | `systemd/hreth-cycle.service` | runs the cycle every time the Pi boots |
 | `systemd/hreth-agent.service` | keeps the live control agent running |
-| `tests/` | 59 tests without hardware (ESP32, SIM800L, camera and DHT22 simulated): `.venv/bin/pytest -q tests` |
+| `tests/` | 67 tests without hardware (ESP32, SIM800L, camera and DHT22 simulated): `.venv/bin/pytest -q tests` |
 | `tomato_resnet50_v1.tflite`, `labels.txt` | the model and the order of its 4 classes |
+| `tete_terrain.py`, `tete_terrain.npz` | **field decision** (default): the model extracts features, a head learned on field photos decides (see below) |
+| `outils/tete_terrain/` | rebuild `tete_terrain.npz` on a PC (`features.py`, then `build_head.py`) |
 | `station.exemple.ini` | configuration template, to copy to `station.ini` |
 | `installer_venv.sh` | creates the `.venv` Python environment on the Pi |
 
@@ -142,6 +144,47 @@ The agent opens the camera only while someone watches and releases it after 30 s
 cycle always has priority (`captures/camera.demande`). The website reopens the video every 100 s (the
 agent ends each stream after 120 s) and retries 3 times after a cut; the agent never resends a frozen
 frame: a frame older than 4 s, or a dead capture thread, restarts the camera.
+
+## Disease decision: field head (v2)
+
+The original model (4 classes, trained on lab photos from Kaggle `zunorain/tomato-dataset-v2`) answers
+« alternariose » on almost anything taken in the field: 99 % on a plain grey image, 100 % on a photo of a
+room (measured on the station, 2026-12-11). The **field head** keeps the model to extract 2,048 features
+(`global_average_pooling` layer) and decides on its own:
+
+1. **Similarity** with 744 field photos of tomato leaves (PlantDoc): below 0.77 → `non_reconnu`.
+2. **Healthy / diseased** (logistic regression): under 40 % `sain`, from 60 % `maladie`, in between `incertain`.
+3. **Disease name** (second regression, 7 diseases: alternariose, cladosporiose, mildiou, mosaïque, septoriose,
+   tache bactérienne, TYLCV), shown only from 50 % confidence; otherwise `maladie_a_confirmer`.
+
+The leaf check (night, blur, bare soil…) still runs first. It is used everywhere: live leaf analysis, plot
+surveys (each cell; a cell `non_reconnu` stays « feuillage » and only colour, trend and climate score it),
+the analysis sequence and `hreth_detect.py`. Same speed (~235 ms per cell on the Pi 4). `version_modele`
+becomes `tomato_resnet50_v1+tete_terrain`; the server accepts the new `non_reconnu` status.
+
+Settings (`[modele]` in `station.ini`): `decision = terrain` (default) or `origine` (former behaviour);
+`seuil_similarite` (empty = 0.77; lower it, e.g. 0.72, if real leaves come out « non reconnue »). The station
+falls back to `origine` by itself if the head file is missing or LiteRT cannot read internal layers.
+
+Performance reported by the head's author (5-fold cross-validation on 744 PlantDoc field photos, 63 healthy):
+healthy recognised 81 % (original model 10 %), diseased 94 % (96 %), firm answer 87 %, disease name right 86 %
+when shown, 238 of 239 non-plant images rejected. **These figures do not come from our plants** and the
+cross-validation script is not in the repository: check on 20–30 photos of our tomatoes with an agronomist,
+then retrain with our own photos and an « other » class.
+
+Rebuild the head on a PC:
+```bash
+pip install ai-edge-litert numpy opencv-python scikit-learn
+git clone --depth 1 https://github.com/pratikkayal/PlantDoc-Dataset
+python3 outils/tete_terrain/features.py PlantDoc-Dataset tomato_resnet50_v1.tflite   # feats.npz
+python3 outils/tete_terrain/build_head.py                                            # tete_terrain.npz
+```
+
+Data: PlantDoc — D. Singh, N. Jain, P. Jain, P. Kayal, S. Kumawat, N. Batra, *PlantDoc: A Dataset for Visual
+Plant Disease Detection*, CoDS-COMAD 2020, CC BY 4.0 (<https://github.com/pratikkayal/PlantDoc-Dataset>).
+`tete_terrain.npz` is derived from it (it contains the features of the reference photos).
+
+Manual test without filling the upload queue: `.venv/bin/python hreth_detect.py --image x.jpg --sans-envoi`.
 
 ## Analysis sequence
 

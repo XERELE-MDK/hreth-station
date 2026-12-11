@@ -186,11 +186,13 @@ def dessiner_carte(photo_reduite, cases, prioritaires, k, ox, oy, taille):
 # ---------------------------------------------------------------- releve complet
 def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidite=None,
              seuil=0.70, modele=None, etiquettes=None, threads=4, max_cases_modele=200,
-             sans_modele=False, dossier=None, quand=None, climat_24h=None):
+             sans_modele=False, dossier=None, quand=None, climat_24h=None, decideur=None):
     """Analyse une photo de parcelle. Renvoie (releve, photo_reduite, carte).
-    `climat_24h` : resume de materiel.esp32.resume_climat (heures humides, min, max)."""
+    `climat_24h` : resume de materiel.esp32.resume_climat (heures humides, min, max).
+    `decideur` : tete_terrain.Decideur (par defaut regle par [modele] de station.ini)."""
     modele = modele or os.path.join(ICI, "tomato_resnet50_v1.tflite")
     etiquettes = etiquettes or os.path.join(ICI, "labels.txt")
+    version_modele = None if sans_modele else os.path.splitext(os.path.basename(modele))[0]
     dossier = dossier or os.path.join(ICI, "captures")
     quand = quand or datetime.now().astimezone()
     t0 = time.perf_counter()
@@ -209,21 +211,24 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
     # Niveau 2 : modele de feuille sur les cases pleines de vegetal (les plus pleines d'abord)
     diagnostics, duree_modele = {}, 0
     if feuille_ok and not sans_modele:
-        noms = [l.strip() for l in open(etiquettes, encoding="utf-8") if l.strip()]
-        it = Interpreter(model_path=modele, num_threads=threads)
-        it.allocate_tensors()
-        entree, sortie = it.get_input_details()[0], it.get_output_details()[0]
+        if decideur is None:
+            import tete_terrain
+            try:
+                config = __import__("hreth_envoi").lire_config()
+            except Exception:
+                config = {}
+            m = config["modele"] if "modele" in config else {}
+            seuil_sim = m.get("seuil_similarite", "").strip()
+            decideur = tete_terrain.Decideur(modele, etiquettes, decision=m.get("decision", "terrain").strip().lower(),
+                                             threads=threads, seuil_origine=seuil,
+                                             seuil_similarite=float(seuil_sim) if seuil_sim else None)
+        version_modele = decideur.version
         a_analyser = sorted(((part_veg[i, j], i, j) for i in range(lignes) for j in range(colonnes)
                              if part_veg[i, j] >= PART_VEGETALE_MODELE_MIN), reverse=True)
         tm = time.perf_counter()
         for _, i, j in a_analyser[:max_cases_modele]:
             x0, y0 = ox + j * taille, oy + i * taille
-            it.set_tensor(entree["index"], vers_tenseur(img.crop((x0, y0, x0 + taille, y0 + taille))))
-            it.invoke()
-            p = it.get_tensor(sortie["index"])[0]
-            k = int(np.argmax(p))
-            diagnostics[(i, j)] = (noms[k], float(p[k]),
-                                   1.0 - float(p[noms.index("Tomato_healthy")]) if "Tomato_healthy" in noms else None)
+            diagnostics[(i, j)] = decideur.analyser(vers_tenseur(img.crop((x0, y0, x0 + taille, y0 + taille))))
         duree_modele = round(1000 * (time.perf_counter() - tm))
 
     # Evolution par rapport aux releves precedents
@@ -249,13 +254,11 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
                         case["delta_vert_" + nom] = round(v - ancien[0], 4)
                 deltas = [d for d in (case["delta_vert_precedent"], case["delta_vert_j7"]) if d is not None]
                 degradation = min(1.0, max(0.0, -min(deltas)) / DEGRADATION_MAX) if deltas else None
-                if (i, j) in diagnostics:
-                    classe, conf, p_mal = diagnostics[(i, j)]
-                    case.update({"classe": classe, "nom": NOMS_FR.get(classe, classe),
-                                 "confiance": round(conf, 3),
-                                 "p_maladie": None if p_mal is None else round(p_mal, 3),
-                                 "statut": "incertain" if conf < seuil else
-                                           "sain" if classe == "Tomato_healthy" else "maladie"})
+                d = diagnostics.get((i, j))
+                if d and d["statut"] != "non_reconnu":
+                    case.update({k: d[k] for k in ("classe", "nom", "confiance", "p_maladie", "statut")})
+                elif d:                       # vegetal, mais pas une feuille de tomate connue : pas de modele
+                    case["non_reconnu"] = True
                 # Photo inexploitable (nuit, flou, pas assez de vegetal) : mesures gardees pour
                 # l'analyse, mais aucun score, donc aucun niveau ni alerte.
                 if feuille_ok:
@@ -272,6 +275,7 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
     resume = {
         "cases": len(cases), "cases_vegetales": len(notes),
         "cases_analysees": len(diagnostics),
+        "cases_non_reconnues": sum(1 for d in diagnostics.values() if d["statut"] == "non_reconnu"),
         "cases_malades": sum(par_classe.values()), "cases_malades_par_classe": par_classe,
         "score_max": score_max,
         "score_moyen": round(sum(c["score"] for c in notes) / len(notes)) if notes else None,
@@ -284,7 +288,7 @@ def analyser(chemin, position=None, taille=TAILLE_CASE, temperature=None, humidi
     releve = {
         "id": str(uuid.uuid4()), "type": "releve", "horodatage": quand.isoformat(timespec="seconds"),
         "position": position, "image": os.path.basename(chemin),
-        "version_modele": None if sans_modele else os.path.splitext(os.path.basename(modele))[0],
+        "version_modele": version_modele,
         "grille": {"lignes": lignes, "colonnes": colonnes, "taille_case_px": taille,
                    "origine_x": ox, "origine_y": oy, "largeur_image": largeur, "hauteur_image": hauteur},
         "controle": {"exploitable": feuille_ok, "raison": raison or None, **controle},

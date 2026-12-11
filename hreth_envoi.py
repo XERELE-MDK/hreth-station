@@ -63,6 +63,7 @@ def lire_config():
         "climat": {"source": "gpio"},
         "servos": {"pan_min": "0", "pan_max": "180", "tilt_min": "20", "tilt_max": "140",
                    "inverser_pan": "non", "inverser_tilt": "non"},
+        "modele": {"decision": "terrain", "seuil_similarite": ""},
         "balayage": {"depart": "60:50", "colonnes": "3", "lignes": "2", "pas_pan": "20", "pas_tilt": "20",
                      "attente_s": "2.0"},
         "agent": {"actif": "non", "port": "8765", "secret": "", "autorises": "10.42.0.1,127.0.0.1",

@@ -188,22 +188,21 @@ class GestionCamera:
 class Analyseur:
     """Le modèle de feuille, chargé une seule fois ; une analyse à la fois."""
 
-    def __init__(self, modele=None, etiquettes=None, threads=2):
-        self.modele = modele or os.path.join(ICI, "tomato_resnet50_v1.tflite")
-        self.etiquettes = etiquettes or os.path.join(ICI, "labels.txt")
-        self.threads = threads
+    def __init__(self, config=None, threads=2, fabrique=None):
+        """fabrique() -> tete_terrain.Decideur ; par défaut réglé par [modele] de station.ini."""
+        self.config, self.threads = config, threads
+        self.fabrique = fabrique
         self.verrou = threading.Lock()
-        self.it = None
+        self.decideur = None
 
     def _charger(self):
-        from hreth_detect import Interpreter
-        self.it = Interpreter(model_path=self.modele, num_threads=self.threads)
-        self.it.allocate_tensors()
-        self.noms = [l.strip() for l in open(self.etiquettes, encoding="utf-8") if l.strip()]
+        import tete_terrain
+        self.decideur = self.fabrique() if self.fabrique else tete_terrain.depuis_config(self.config, self.threads)
+        journal.info("analyse de feuille : décision %s", self.decideur.decision)
 
-    def feuille(self, img: Image.Image, recadrage=0.6, seuil=0.70) -> dict:
-        """Analyse du carré central : contrôle de feuille, puis modèle si la feuille est exploitable."""
-        from hreth_detect import NOMS_FR, verifier_feuille, vers_tenseur
+    def feuille(self, img: Image.Image, recadrage=0.6) -> dict:
+        """Analyse du carré central : contrôle de feuille, puis modèle et décision (terrain ou origine)."""
+        from hreth_detect import verifier_feuille, vers_tenseur
         debut = time.perf_counter()
         l, h = img.size
         cote = int(min(l, h) * recadrage)
@@ -215,17 +214,10 @@ class Analyseur:
                "classe": None, "nom": None, "confiance": None, "statut": "pas_de_feuille", "probas": {}}
         if ok:
             with self.verrou:
-                if self.it is None:
+                if self.decideur is None:
                     self._charger()
-                e, s = self.it.get_input_details()[0], self.it.get_output_details()[0]
-                self.it.set_tensor(e["index"], vers_tenseur(carre))
-                self.it.invoke()
-                p = self.it.get_tensor(s["index"])[0]
-            k = int(p.argmax())
-            classe = self.noms[k]
-            res.update(classe=classe, nom=NOMS_FR.get(classe, classe), confiance=round(float(p[k]), 3),
-                       probas={n: round(float(v), 3) for n, v in zip(self.noms, p)},
-                       statut="incertain" if p[k] < seuil else ("sain" if classe == "Tomato_healthy" else "maladie"))
+                d = self.decideur.analyser(vers_tenseur(carre))
+            res.update(d)
         res["duree_ms"] = round(1000 * (time.perf_counter() - debut))
         return res
 
@@ -746,7 +738,7 @@ def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None
         "config": config, "dossier": dossier, "secret": a.get("secret", ""),
         "autorises": {x.strip() for x in a.get("autorises", "").split(",") if x.strip()},
         "camera": camera or GestionCamera(dossier, images_par_seconde=int(a.get("images_par_seconde", "5"))),
-        "analyseur": analyseur or Analyseur(),
+        "analyseur": analyseur or Analyseur(config),
         "climat": climat or Climat(),
         "servos": servos or Servos(config),
     }

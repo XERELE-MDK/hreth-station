@@ -126,7 +126,8 @@ def test_analyse_du_carre_central(agent):
     code, _, corps = appeler(base, "GET", "/analyse")
     r = json.loads(corps)
     assert code == 200 and r["feuille"] is True
-    assert r["statut"] in ("sain", "maladie", "incertain") and 0 <= r["confiance"] <= 1
+    assert r["statut"] in ("sain", "maladie", "incertain", "non_reconnu")
+    assert r["confiance"] is None if r["statut"] == "non_reconnu" else 0 <= r["confiance"] <= 1
     assert 0 < r["cadre"]["largeur"] < 1
 
 

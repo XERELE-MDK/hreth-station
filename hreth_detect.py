@@ -5,7 +5,11 @@ Prend une photo avec la camera (ou lit une image), verifie qu'elle montre bien u
 la passe dans le modele ResNet50 converti en TensorFlow Lite, puis enregistre le resultat
 dans un journal CSV et dans la file d'envoi (hreth_envoi.py).
 
-Statuts : sain | maladie | incertain (confiance < seuil) | pas_de_feuille (controle refuse).
+Decision (tete_terrain.py) : « terrain » par defaut (tete apprise sur des photos de champ),
+« origine » = les 4 classes du modele (--decision ou [modele] decision de station.ini).
+
+Statuts : sain | maladie | incertain | non_reconnu (pas une feuille de tomate connue, terrain)
+          | pas_de_feuille (controle refuse).
 
 Exemples :
   python3 hreth_detect.py --image feuille.jpg          # tester sur une image
@@ -13,6 +17,7 @@ Exemples :
   python3 hreth_detect.py --recadrage 0.6              # garder le centre (60 %) de la photo
   python3 hreth_detect.py --position pos1 --envoyer    # puis envoyer au serveur (hreth_envoi.py)
   python3 hreth_detect.py --image x.jpg --sans-controle   # sauter le controle de feuille
+  python3 hreth_detect.py --image x.jpg --sans-envoi      # essai : rien dans la file d'envoi
 """
 import argparse
 import csv
@@ -39,12 +44,7 @@ PART_VEGETALE_MIN = 0.15  # au moins 15 % de l'image doit etre du vegetal
 COHERENCE_MIN = 0.60      # le vegetal doit former des zones pleines, pas des points epars
 LUMINOSITE_MIN, LUMINOSITE_MAX = 35, 235
 NETTETE_MIN = 8.0         # variance du laplacien (image 256 px) : en dessous, photo floue
-NOMS_FR = {
-    "Tomato_Bacterial_spot": "Tache bactérienne",
-    "Tomato_Early_blight": "Alternariose (brûlure précoce)",
-    "Tomato__Tomato_YellowLeaf__Curl_Virus": "Virus de l'enroulement jaune (TYLCV)",
-    "Tomato_healthy": "Feuille saine",
-}
+from tete_terrain import NOMS_ORIGINE as NOMS_FR  # noqa: E402  (les 4 classes du modele d'origine)
 
 
 def _fichier_demande_camera():
@@ -179,19 +179,23 @@ def main():
     p.add_argument("--etiquettes", default=os.path.join(ICI, "labels.txt"))
     p.add_argument("--image", help="image à analyser ; sans cette option, on prend une photo")
     p.add_argument("--dossier", default=os.path.join(ICI, "captures"), help="photos et journal")
-    p.add_argument("--seuil", type=float, default=0.70, help="confiance minimale pour conclure")
+    p.add_argument("--seuil", type=float, default=0.70, help="décision d'origine : confiance minimale pour conclure")
+    p.add_argument("--decision", choices=("terrain", "origine"),
+                   help="terrain = tête apprise sur des photos de champ (défaut : [modele] de station.ini)")
+    p.add_argument("--seuil-similarite", type=float,
+                   help="terrain : ressemblance minimale avec une feuille connue (défaut 0,77)")
     p.add_argument("--recadrage", type=float, default=1.0, help="part du carré central gardée (0-1)")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--position", help="position de la caméra (pos0, pos1, pos2)")
     p.add_argument("--envoyer", action="store_true", help="envoyer la file au serveur juste après")
     p.add_argument("--sans-controle", action="store_true", help="ne pas vérifier la présence d'une feuille")
+    p.add_argument("--sans-envoi", action="store_true", help="essai : ne rien mettre dans la file d'envoi")
     a = p.parse_args()
 
     os.makedirs(a.dossier, exist_ok=True)
     horodatage = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     chemin = a.image or photographier(os.path.join(a.dossier, f"{horodatage}.jpg"))
 
-    etiquettes = [l.strip() for l in open(a.etiquettes, encoding="utf-8") if l.strip()]
     img = recadrer(chemin, a.recadrage)
     if a.sans_controle:
         feuille_ok, raison, mesures = True, "", {}
@@ -201,41 +205,39 @@ def main():
     # Toujours les memes colonnes, pour que le journal CSV reste lisible
     resultat = {"horodatage": horodatage, "image": os.path.basename(chemin), "classe": None,
                 "nom": None, "confiance": None, "statut": "pas_de_feuille", "raison": raison,
-                "duree_ms": None}
+                "duree_ms": None, "decision": None, "similarite": None, "p_maladie": None}
     resultat.update({k: mesures.get(k) for k in ("part_vegetale", "coherence", "luminosite", "nettete")})
-    resultat.update({f"p_{e}": None for e in etiquettes})
+    version = os.path.splitext(os.path.basename(a.modele))[0]
 
     if feuille_ok:                      # le modele n'est charge que s'il y a une feuille
-        it = Interpreter(model_path=a.modele, num_threads=a.threads)
-        it.allocate_tensors()
-        entree, sortie = it.get_input_details()[0], it.get_output_details()[0]
+        import tete_terrain
+        try:
+            import hreth_envoi
+            reglage = hreth_envoi.lire_config()["modele"]
+        except Exception:
+            reglage = {}
+        seuil_sim = a.seuil_similarite
+        if seuil_sim is None and reglage.get("seuil_similarite", "").strip():
+            seuil_sim = float(reglage["seuil_similarite"])
+        decideur = tete_terrain.Decideur(a.modele, a.etiquettes, threads=a.threads, seuil_origine=a.seuil,
+                                         decision=a.decision or reglage.get("decision", "terrain").strip().lower(),
+                                         seuil_similarite=seuil_sim)
+        version = decideur.version
         t0 = time.perf_counter()
-        it.set_tensor(entree["index"], vers_tenseur(img))
-        it.invoke()
-        probas = it.get_tensor(sortie["index"])[0]
-        duree_ms = round(1000 * (time.perf_counter() - t0))
-
-        k = int(np.argmax(probas))
-        classe, confiance = etiquettes[k], float(probas[k])
-        if confiance < a.seuil:
-            statut, raison = "incertain", f"confiance < {a.seuil}"   # ne pas alerter : reprendre une photo
-        elif classe == "Tomato_healthy":
-            statut = "sain"
-        else:
-            statut = "maladie"
-        resultat.update({"classe": classe, "nom": NOMS_FR.get(classe, classe),
-                         "confiance": round(confiance, 3), "statut": statut, "raison": raison,
-                         "duree_ms": duree_ms})
-        resultat.update({f"p_{e}": round(float(v), 4) for e, v in zip(etiquettes, probas)})
+        d = decideur.analyser(vers_tenseur(img))
+        resultat.update({k: d.get(k) for k in ("classe", "nom", "confiance", "statut", "raison",
+                                               "decision", "similarite", "p_maladie")})
+        resultat["duree_ms"] = round(1000 * (time.perf_counter() - t0))
 
     ecrire_journal(os.path.join(a.dossier, "journal.csv"), resultat)
     print(json.dumps(resultat, ensure_ascii=False))
 
     # File d'attente d'envoi (hreth_envoi.py) : une panne ici ne doit jamais casser la détection
+    if a.sans_envoi:
+        return
     try:
         import hreth_envoi
-        hreth_envoi.ajouter(resultat, chemin, position=a.position,
-                            version_modele=os.path.splitext(os.path.basename(a.modele))[0])
+        hreth_envoi.ajouter(resultat, chemin, position=a.position, version_modele=version)
         if a.envoyer:
             print(json.dumps({"envoi": hreth_envoi.envoyer()}, ensure_ascii=False))
     except Exception as e:
