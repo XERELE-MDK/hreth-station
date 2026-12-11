@@ -1,4 +1,4 @@
-"""SMS par le module SIM800L (UART0 du Pi : /dev/serial0, commandes AT).
+"""SMS par le module SIM800L (UART5 du Pi : GPIO12 TX, GPIO13 RX, /dev/ttyAMA5, commandes AT).
 
 Le SIM800L ne marche qu'en 2G. Le texte est mis en alphabet GSM simple (sans accents)
 et limité à 160 caractères : un seul SMS, lisible sur tous les téléphones.
@@ -21,7 +21,7 @@ def texte_gsm(texte: str, maximum=160) -> str:
 
 
 class GSM:
-    def __init__(self, port="/dev/serial0", vitesse=9600, liaison=None):
+    def __init__(self, port="/dev/ttyAMA5", vitesse=9600, liaison=None):
         if liaison is None:
             import serial
             liaison = serial.Serial(port, vitesse, timeout=0.5)

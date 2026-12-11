@@ -1,10 +1,13 @@
-"""Dialogue avec l'ESP32 (liaison série UART3 du Pi : GPIO4 TX, GPIO5 RX).
+"""Dialogue avec l'ESP32 (liaison série UART0 du Pi : GPIO14 TX -> GPIO16 de l'ESP32, GPIO15 RX <- GPIO17).
 
 Une commande JSON par ligne, une réponse JSON par ligne (voir firmware/hreth_esp32).
 Les lignes qui ne commencent pas par « { » sont des messages de débogage : ignorées.
 """
+import fcntl
 import json
 import logging
+import os
+import tempfile
 import time
 from datetime import datetime, timedelta
 
@@ -15,11 +18,25 @@ class ErreurESP32(Exception):
     pass
 
 
+class ESP32Occupe(ErreurESP32):
+    """Le port série est déjà pris (cycle automatique ou autre mouvement en cours)."""
+
+
+VERROU = os.path.join(tempfile.gettempdir(), "hreth-esp32.verrou")
+
+
 class ESP32:
-    def __init__(self, port="/dev/ttyAMA3", vitesse=115200, delai_s=4.0, liaison=None):
+    def __init__(self, port="/dev/serial0", vitesse=115200, delai_s=4.0, liaison=None, attente_verrou_s=10.0):
+        """attente_verrou_s : le cycle et l'agent ne parlent jamais à l'ESP32 en même temps (verrou fichier)."""
+        self.verrou = None
         if liaison is None:
-            import serial                                # pyserial, seulement sur le Pi
-            liaison = serial.Serial(port, vitesse, timeout=0.2)
+            self.verrou = _prendre_verrou(attente_verrou_s)
+            try:
+                import serial                            # pyserial, seulement sur le Pi
+                liaison = serial.Serial(port, vitesse, timeout=0.2)
+            except Exception:
+                self._lacher_verrou()
+                raise
         self.liaison = liaison
         self.delai_s = delai_s
 
@@ -55,14 +72,59 @@ class ESP32:
     def servo(self, pan: int, tilt: int) -> dict:
         return self.commande({"cmd": "servo", "pan": int(pan), "tilt": int(tilt)}, delai_s=10)
 
+    def maintenance(self) -> dict:
+        """Le site est ouvert : l'ESP32 repousse la coupure du Pi de 5 min (2 h au plus)."""
+        return self.commande({"cmd": "maintenance"}, delai_s=2)
+
     def termine(self) -> dict:
         return self.commande({"cmd": "termine"})
+
+    def _lacher_verrou(self):
+        if self.verrou is not None:
+            try:
+                fcntl.flock(self.verrou, fcntl.LOCK_UN)
+                self.verrou.close()
+            except OSError:
+                pass
+            self.verrou = None
 
     def fermer(self):
         try:
             self.liaison.close()
         except Exception:
             pass
+        self._lacher_verrou()
+
+
+def _prendre_verrou(attente_s: float):
+    f = open(VERROU, "a")
+    fin = time.monotonic() + attente_s
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() >= fin:
+                f.close()
+                raise ESP32Occupe("liaison avec l'ESP32 déjà utilisée (cycle automatique en cours ?)")
+            time.sleep(0.1)
+
+
+def reveiller(broche=17, duree_s=0.15) -> bool:
+    """Impulsion COURTE sur le fil GPIO17 -> GPIO27 : réveille l'ESP32 endormi (firmware 1.1).
+
+    Plus courte que 0,5 s, elle n'est jamais prise pour « terminé » par un ESP32 déjà éveillé.
+    """
+    try:
+        from gpiozero import OutputDevice
+    except ImportError:
+        journal.warning("gpiozero absent : réveil de l'ESP32 par le fil impossible")
+        return False
+    sortie = OutputDevice(broche)
+    sortie.on()
+    time.sleep(duree_s)
+    sortie.close()
+    return True
 
 
 def signal_termine(broche=17, duree_s=1.0) -> bool:

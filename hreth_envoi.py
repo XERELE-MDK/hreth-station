@@ -59,13 +59,15 @@ def lire_config():
                   "delai_requete_s": "30"},
         "stockage": {"dossier": os.path.join(ICI, "captures")},
         # Utilises par hreth_cycle.py (cycle complet de la station)
-        "esp32": {"actif": "oui", "port": "/dev/ttyAMA5", "vitesse": "115200"},
+        "esp32": {"actif": "oui", "port": "/dev/serial0", "vitesse": "115200"},
         "climat": {"source": "gpio"},
+        "servos": {"pan_min": "0", "pan_max": "180", "tilt_min": "20", "tilt_max": "140",
+                   "inverser_pan": "non", "inverser_tilt": "non"},
         "agent": {"actif": "non", "port": "8765", "secret": "", "autorises": "10.42.0.1,127.0.0.1",
                   "images_par_seconde": "5"},
         "cycle": {"positions": "pos0:90:60", "attente_servo_s": "1.5", "eteindre": "non",
                   "delai_envoi_s": "120", "sans_modele": "non"},
-        "sms": {"numeros": "", "port": "/dev/serial0", "vitesse": "9600", "max_par_jour": "1"},
+        "sms": {"numeros": "", "port": "/dev/ttyAMA5", "vitesse": "9600", "max_par_jour": "1"},
     })
     c.read(FICHIER_CONFIG, encoding="utf-8")
     if os.environ.get("HRETH_URL"):

@@ -250,3 +250,142 @@ def test_image_minuscule_refusee_proprement(agent):
     base, _ = agent
     code, _, corps = appeler(base, "POST", "/image?mode=parcelle", jpeg(taille=(40, 30)))
     assert code == 400 and "petite" in json.loads(corps)["erreur"]
+
+
+# ------------------------------------------------------------------ servomoteurs
+@pytest.fixture
+def agent_servos(config):
+    config["agent"]["secret"] = SECRET
+    config["agent"]["autorises"] = "127.0.0.1"
+    config["cycle"]["positions"] = "pos0:90:60, pos1:30:100"
+    esp = FauxESP32()
+    servos = hreth_agent.Servos(config, ouvrir=lambda: esp, reveiller=lambda: esp.appels.append(("réveil",)),
+                                attente_reveil_s=0)
+    serveur = hreth_agent.creer_serveur(config, camera=hreth_agent.GestionCamera(config["stockage"]["dossier"], FausseCamera),
+                                        hote="127.0.0.1", port=0, servos=servos)
+    threading.Thread(target=serveur.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{serveur.server_address[1]}", esp, servos
+    serveur.shutdown()
+
+
+def test_servo_position_inconnue_puis_mouvement(agent_servos):
+    base, esp, _ = agent_servos
+    e = json.loads(appeler(base, "GET", "/servo")[2])
+    assert e["connue"] is False and e["limites"]["tilt_min"] == 20
+    assert [p["nom"] for p in e["positions"]] == ["pos0", "pos1"]
+    statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 120, "tilt": 70}).encode())
+    assert statut == 200 and (json.loads(r)["pan"], json.loads(r)["tilt"]) == (120, 70)
+    assert json.loads(appeler(base, "GET", "/servo")[2])["connue"] is True
+    assert esp.appels[-1] == ("servo", 120, 70)
+
+
+def test_servo_borne_aux_limites_et_position_nommee(agent_servos):
+    base, esp, _ = agent_servos
+    r = json.loads(appeler(base, "POST", "/servo", json.dumps({"pan": 250, "tilt": 0}).encode())[2])
+    assert (r["pan"], r["tilt"]) == (180, 20) and esp.appels[-1] == ("servo", 180, 20)
+    r = json.loads(appeler(base, "POST", "/servo", json.dumps({"position": "pos1"}).encode())[2])
+    assert (r["pan"], r["tilt"]) == (30, 100)
+
+
+@pytest.mark.parametrize("corps", [b"pas du json", b'{"pan": "90", "tilt": 60}', b'{"pan": 90}', b'{"pan": true, "tilt": 60}',
+                                   b'{"position": "pos9"}'])
+def test_servo_demande_invalide(agent_servos, corps):
+    base, esp, _ = agent_servos
+    assert appeler(base, "POST", "/servo", corps)[0] == 400
+    assert esp.appels == []
+
+
+def test_servo_esp32_absent_ou_muet(agent_servos):
+    base, esp, servos = agent_servos
+    esp.en_panne = True
+    statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 90, "tilt": 60}).encode())
+    assert statut == 409 and "ne répond pas" in json.loads(r)["erreur"]
+
+    def sans_port():
+        raise OSError("/dev/serial0 introuvable")
+    servos.ouvrir = sans_port
+    statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 90, "tilt": 60}).encode())
+    assert statut == 409 and "injoignable" in json.loads(r)["erreur"]
+    assert servos.etat()["connue"] is False
+
+
+def test_servo_un_seul_mouvement_a_la_fois(agent_servos):
+    base, _, servos = agent_servos
+    servos.verrou.acquire()
+    try:
+        statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 90, "tilt": 60}).encode())
+        assert statut == 409 and "déjà en cours" in json.loads(r)["erreur"]
+    finally:
+        servos.verrou.release()
+
+
+def test_bouton_viser_passe_par_les_servos(agent_servos):
+    base, esp, servos = agent_servos
+    r = json.loads(appeler(base, "POST", "/actions/viser_pos0")[2])
+    assert r["ok"] is True and esp.appels[-1] == ("servo", 90, 60) and servos.etat()["pan"] == 90
+
+
+def test_servo_reveille_l_esp32_endormi_puis_reessaie(agent_servos):
+    base, esp, _ = agent_servos
+    reponses = iter([RuntimeError("pas de réponse"), None])
+    servo_normal = esp.servo
+
+    def servo(pan, tilt):
+        e = next(reponses)
+        if e:
+            esp.appels.append(("muet",))
+            raise e
+        return servo_normal(pan, tilt)
+    esp.servo = servo
+    statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 100, "tilt": 70}).encode())
+    assert statut == 200 and json.loads(r)["pan"] == 100
+    assert esp.appels == [("muet",), ("réveil",), ("servo", 100, 70)]
+
+
+def test_servo_occupe_par_le_cycle_sans_reveil(agent_servos):
+    from materiel.esp32 import ESP32Occupe
+    base, esp, servos = agent_servos
+
+    def occupe():
+        raise ESP32Occupe("liaison avec l'ESP32 déjà utilisée (cycle automatique en cours ?)")
+    servos.ouvrir = occupe
+    statut, _, r = appeler(base, "POST", "/servo", json.dumps({"pan": 90, "tilt": 60}).encode())
+    assert statut == 409 and "cycle automatique" in json.loads(r)["erreur"]
+    assert esp.appels == []                                   # pas d'impulsion de réveil
+
+
+def test_position_lue_sur_l_esp32(agent_servos):
+    base, esp, _ = agent_servos
+    esp.bonjour = lambda: {"ok": True, "version": "1.1", "pan": 75, "tilt": 95}
+    e = json.loads(appeler(base, "GET", "/servo")[2])
+    assert (e["pan"], e["tilt"], e["connue"]) == (75, 95, True)
+
+
+def test_maintenance_tant_que_le_site_est_ouvert(agent_servos):
+    base, esp, servos = agent_servos
+    ctx = {"servos": servos}
+    arret = threading.Event()
+    fil = threading.Thread(target=hreth_agent.entretien, args=(ctx, 0.05, 0.3, arret), daemon=True)
+    fil.start()
+    time.sleep(0.2)
+    assert ("maintenance",) not in esp.appels                 # personne sur le site : rien
+    ctx["activite"] = time.monotonic()
+    time.sleep(0.2)
+    assert ("maintenance",) in esp.appels
+    time.sleep(0.5)                                           # plus d'activité depuis > 0,3 s
+    m = esp.appels.count(("maintenance",))
+    time.sleep(0.3)
+    assert esp.appels.count(("maintenance",)) == m
+    arret.set()
+
+
+def test_verrou_entre_cycle_et_agent(tmp_path, monkeypatch):
+    from materiel import esp32
+    monkeypatch.setattr(esp32, "VERROU", str(tmp_path / "verrou"))
+    premier = esp32._prendre_verrou(0)
+    with pytest.raises(esp32.ESP32Occupe):
+        esp32._prendre_verrou(0.2)
+    import fcntl
+    fcntl.flock(premier, fcntl.LOCK_UN)
+    premier.close()
+    esp32._prendre_verrou(0).close()

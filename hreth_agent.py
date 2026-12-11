@@ -2,8 +2,9 @@
 """HRETH-TECH - agent de pilotage en direct (appelé uniquement par le serveur Django).
 
 Rôle : seul « propriétaire » de la caméra quand le site l'utilise ; flux vidéo MJPEG, analyse
-en temps réel du carré central, photo + relevé, analyse d'une image envoyée, liste FERMÉE
-d'actions (aucune commande shell libre).
+en temps réel du carré central, photo + relevé, analyse d'une image envoyée, orientation de la
+caméra (servos pan / tilt par l'ESP32, dans les limites de [servos]), liste FERMÉE d'actions
+(aucune commande shell libre).
 
 Sécurité :
   - chaque requête est signée par le serveur : en-têtes X-HRETH-Horodatage (secondes Unix) et
@@ -256,6 +257,114 @@ class Climat:
             return dict(self.derniere)
 
 
+# ------------------------------------------------------------------ servomoteurs (par l'ESP32)
+class ServoIndisponible(Exception):
+    """ESP32 absent, muet ou déjà occupé : l'agent répond 409 avec ce message."""
+
+
+class Servos:
+    """Oriente la caméra (pan / tilt) par l'ESP32 et retient la dernière position connue.
+
+    Un seul mouvement à la fois (verrou) : deux pages ouvertes ne se battent pas pour la liaison série.
+    Les limites sont celles de [servos] dans station.ini, gardées identiques à celles du firmware.
+    """
+
+    def __init__(self, config, ouvrir=None, reveiller=None, attente_reveil_s=2.0):
+        s = config["servos"] if "servos" in config else {}
+        self.limites = {"pan_min": int(s.get("pan_min", 0)), "pan_max": int(s.get("pan_max", 180)),
+                        "tilt_min": int(s.get("tilt_min", 20)), "tilt_max": int(s.get("tilt_max", 140))}
+        self.inverser = {"pan": s.get("inverser_pan", "non") == "oui", "tilt": s.get("inverser_tilt", "non") == "oui"}
+        texte = config["cycle"].get("positions", "") if "cycle" in config else ""
+        self.positions = []
+        for morceau in texte.split(","):
+            if morceau.count(":") == 2:
+                nom, pan, tilt = morceau.strip().split(":")
+                self.positions.append({"nom": nom, "pan": int(pan), "tilt": int(tilt)})
+        self.ouvrir = ouvrir or (lambda: _esp32({"config": config}, attente_verrou_s=1.0))
+        if reveiller is None:
+            from materiel.esp32 import reveiller
+        self.reveiller = reveiller
+        self.attente_reveil_s = attente_reveil_s
+        self.verrou = threading.Lock()
+        self.pan = self.tilt = None
+
+    def etat(self) -> dict:
+        return {"pan": self.pan, "tilt": self.tilt, "connue": self.pan is not None,
+                "limites": self.limites, "inverser": self.inverser, "positions": self.positions}
+
+    def borner(self, pan: int, tilt: int) -> tuple[int, int]:
+        L = self.limites
+        return (max(L["pan_min"], min(L["pan_max"], pan)), max(L["tilt_min"], min(L["tilt_max"], tilt)))
+
+    def _parler(self, f):
+        """Ouvre la liaison, appelle f(esp), referme. Lève ServoIndisponible avec un message clair."""
+        from materiel.esp32 import ESP32Occupe
+        try:
+            esp = self.ouvrir()
+        except ESP32Occupe as e:
+            raise ServoIndisponible(str(e))
+        except Exception as e:                           # port série absent (UART non activé…)
+            raise ServoIndisponible(f"ESP32 injoignable : {e}")
+        try:
+            return f(esp)
+        except Exception as e:
+            raise ServoIndisponible(f"l'ESP32 ne répond pas : {e}")
+        finally:
+            esp.fermer()
+
+    def viser(self, pan: int, tilt: int) -> dict:
+        pan, tilt = self.borner(pan, tilt)
+        if not self.verrou.acquire(timeout=0.5):
+            raise ServoIndisponible("un mouvement est déjà en cours")
+        try:
+            try:
+                r = self._parler(lambda esp: esp.servo(pan, tilt))
+            except ServoIndisponible as e:
+                if "ne répond pas" not in str(e):
+                    raise
+                # ESP32 endormi : impulsion courte sur le fil GPIO17 -> GPIO27, puis un second essai
+                journal.info("ESP32 muet : réveil par le fil puis nouvel essai")
+                self.reveiller()
+                time.sleep(self.attente_reveil_s)
+                r = self._parler(lambda esp: esp.servo(pan, tilt))
+            self.pan, self.tilt = int(r.get("pan", pan)), int(r.get("tilt", tilt))
+            return self.etat()
+        finally:
+            self.verrou.release()
+
+    def lire_position(self) -> None:
+        """Position connue de l'ESP32 (firmware 1.1 : « bonjour » donne pan et tilt). Sans réveil, sans erreur."""
+        if self.pan is not None or not self.verrou.acquire(blocking=False):
+            return
+        try:
+            r = self._parler(lambda esp: esp.bonjour())
+            if "pan" in r and "tilt" in r:
+                self.pan, self.tilt = int(r["pan"]), int(r["tilt"])
+        except ServoIndisponible:
+            pass
+        finally:
+            self.verrou.release()
+
+    def entretenir(self) -> bool:
+        """Signe de vie « maintenance » : l'ESP32 garde le Pi allumé et reste à l'écoute 5 min de plus."""
+        if not self.verrou.acquire(blocking=False):
+            return False
+        try:
+            self._parler(lambda esp: esp.maintenance())
+            return True
+        except ServoIndisponible as e:
+            journal.debug("maintenance ESP32 non envoyée : %s", e)
+            return False
+        finally:
+            self.verrou.release()
+
+    def position(self, nom: str) -> dict:
+        for p in self.positions:
+            if p["nom"] == nom:
+                return self.viser(p["pan"], p["tilt"])
+        raise ValueError(f"position {nom} absente de [cycle] positions dans station.ini")
+
+
 # ------------------------------------------------------------------ actions (liste fermée)
 def _executer(cmd, delai):
     p = subprocess.run(cmd, cwd=ICI, capture_output=True, text=True, timeout=delai)
@@ -296,10 +405,10 @@ def action_climat(ctx):
     return f"Température : {m['temperature_c']} °C\nHumidité : {m['humidite_pct']} %"
 
 
-def _esp32(ctx):
+def _esp32(ctx, attente_verrou_s=10.0):
     from materiel.esp32 import ESP32
     c = ctx["config"]["esp32"]
-    return ESP32(c["port"], int(c["vitesse"]))
+    return ESP32(c["port"], int(c["vitesse"]), attente_verrou_s=attente_verrou_s)
 
 
 def action_esp32_bonjour(ctx):
@@ -323,15 +432,10 @@ def action_esp32_meteo(ctx):
 
 def _viser(nom):
     def action(ctx):
-        from hreth_cycle import lire_positions
-        positions = {n: (p, t) for n, p, t in lire_positions(ctx["config"]["cycle"]["positions"])}
-        if nom not in positions:
-            raise RuntimeError(f"position {nom} absente de [cycle] positions dans station.ini")
-        esp = _esp32(ctx)
         try:
-            return json.dumps(esp.servo(*positions[nom]), ensure_ascii=False)
-        finally:
-            esp.fermer()
+            return json.dumps(ctx["servos"].position(nom), ensure_ascii=False)
+        except ServoIndisponible as e:
+            raise RuntimeError(str(e))
     return action
 
 
@@ -429,6 +533,7 @@ class Agent(BaseHTTPRequestHandler):
                 sig, signature(c["secret"], self.command, self.path, ts, corps)):
             self._erreur(401, "signature absente, invalide ou trop ancienne")
             return False
+        c["activite"] = time.monotonic()                # le site est ouvert : voir entretien()
         return True
 
     def _corps(self) -> bytes | None:
@@ -464,6 +569,9 @@ class Agent(BaseHTTPRequestHandler):
             if url.path == "/analyse":
                 img, _ = cam.image()
                 return self._json(200, self.ctx["analyseur"].feuille(img))
+            if url.path == "/servo":
+                self.ctx["servos"].lire_position()
+                return self._json(200, self.ctx["servos"].etat())
             if url.path == "/actions":
                 return self._json(200, [{"nom": n, "libelle": a[0], "groupe": a[1], "confirmation": a[2],
                                          "delai_s": a[3]} for n, a in ACTIONS.items()])
@@ -502,14 +610,29 @@ class Agent(BaseHTTPRequestHandler):
                 return self._json(200, self.ctx["analyseur"].feuille(img, recadrage=1.0))
             if url.path.startswith("/actions/"):
                 return self._action(url.path.split("/", 2)[2], q)
+            if url.path == "/servo":
+                return self._servo(corps)
             return self._erreur(404, "route inconnue")
-        except CameraOccupee as e:
+        except (CameraOccupee, ServoIndisponible) as e:
             return self._erreur(409, str(e))
         except ValueError as e:                  # donnée refusée (image inadaptée…) : message clair
             return self._erreur(400, str(e))
         except (Exception, SystemExit) as e:     # jamais de connexion coupée sans réponse
             journal.exception("échec %s", url.path)
             return self._erreur(500, f"erreur de l'agent : {e}")
+
+    def _servo(self, corps: bytes):
+        """{"pan": 90, "tilt": 60} (degrés, bornés aux limites) ou {"position": "pos1"} (station.ini)."""
+        try:
+            d = json.loads(corps or b"{}")
+        except json.JSONDecodeError:
+            return self._erreur(400, "corps JSON attendu")
+        servos = self.ctx["servos"]
+        if isinstance(d, dict) and isinstance(d.get("position"), str):
+            return self._json(200, servos.position(d["position"]))
+        if not (isinstance(d, dict) and all(type(d.get(k)) is int for k in ("pan", "tilt"))):
+            return self._erreur(400, "donner pan et tilt en degrés entiers, ou une position")
+        return self._json(200, servos.viser(d["pan"], d["tilt"]))
 
     def _action(self, nom, q):
         if nom not in ACTIONS:
@@ -571,7 +694,7 @@ def _temperature_cpu():
         return None
 
 
-def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None, climat=None):
+def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None, climat=None, servos=None):
     a = config["agent"]
     dossier = config["stockage"]["dossier"]
     os.makedirs(dossier, exist_ok=True)
@@ -581,8 +704,18 @@ def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None
         "camera": camera or GestionCamera(dossier, images_par_seconde=int(a.get("images_par_seconde", "5"))),
         "analyseur": analyseur or Analyseur(),
         "climat": climat or Climat(),
+        "servos": servos or Servos(config),
     }
     return ThreadingHTTPServer((hote, int(port if port is not None else a.get("port", "8765"))), Agent)
+
+
+def entretien(ctx, periode_s=60, fenetre_s=300, arret=None):
+    """Tant que le site a parlé à l'agent depuis moins de 5 min, « maintenance » à l'ESP32 chaque minute :
+    il garde le Pi allumé et reste à l'écoute des servos. Site fermé : plus rien, l'ESP32 reprend son cycle."""
+    arret = arret or threading.Event()
+    while not arret.wait(periode_s):
+        if time.monotonic() - ctx.get("activite", float("-inf")) <= fenetre_s:
+            ctx["servos"].entretenir()
 
 
 def main():
@@ -591,6 +724,8 @@ def main():
     if not config["agent"].get("secret"):
         raise SystemExit("[agent] secret vide dans station.ini : le donner avec « manage.py configurer_agent »")
     serveur = creer_serveur(config)
+    if config["esp32"].get("actif", "oui") == "oui":
+        threading.Thread(target=entretien, args=(Agent.ctx,), daemon=True, name="maintenance-esp32").start()
     journal.info("agent prêt sur le port %s (adresses autorisées : %s)", serveur.server_address[1],
                  ", ".join(sorted(Agent.ctx["autorises"])))
     serveur.serve_forever()

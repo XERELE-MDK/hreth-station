@@ -17,7 +17,7 @@ $CLI compile --fqbn esp32:esp32:esp32 firmware/hreth_esp32
 $CLI upload  --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 firmware/hreth_esp32
 ```
 
-Verified: compiles with the esp32 core 3.3.12 (24 % of program memory).
+Verified: compiles with the esp32 core 3.3.12 (firmware 1.1: 24 % of program memory).
 
 ## Debug messages
 
@@ -29,7 +29,7 @@ USB serial monitor at 115200 baud: `# mesure 27.4 C 81.0 %`, `# cycle : allumage
 | Setting | Default |
 |---|---|
 | `RELAIS_ACTIF_HAUT` | `true` (set `false` if the relay module is active-low) |
-| Pins | DHT22 GPIO4, servos GPIO18 / GPIO19, relay GPIO26, "done" GPIO27, serial link GPIO16 (RX) / GPIO17 (TX) |
+| Pins | servos GPIO18 (pan) / GPIO19 (tilt), relay GPIO26, "done" GPIO27 (← Pi GPIO17), serial link GPIO16 (RX ← Pi GPIO14) / GPIO17 (TX → Pi GPIO15), optional DHT22 GPIO4 (the project's sensor is on the Pi) |
 | `HEURE_CYCLE`, `MINUTE_CYCLE` | 10:00 (Mauritania time = UTC) |
 | `PAN_MIN/MAX`, `TILT_MIN/MAX` | servo limits: set them so an axis is never forced |
 
@@ -37,3 +37,20 @@ USB serial monitor at 115200 baud: `# mesure 27.4 C 81.0 %`, `# cycle : allumage
 
 Connecting the battery (or a reset) starts **a cycle immediately**: handy to check the station
 on site. The ESP32 then receives the exact time from the Pi and runs at 10:00 every day.
+
+## Live control from the website (firmware 1.1)
+
+- The Pi's agent sends `{"cmd":"maintenance"}` every minute while someone uses the website
+  (5 min window). Each one, and each `servo` command, pushes the Pi power-off back by 5 min,
+  capped at 2 h from the start of the cycle (battery).
+- `bonjour` now also returns the servo position (`pan`, `tilt`) and the remaining time (`reste_s`).
+- The "done" wire (Pi GPIO17 → ESP32 GPIO27) also **wakes** a sleeping ESP32: a short pulse
+  (< 0.5 s) wakes it and opens a listening window; only a level held ≥ 0.5 s means "done".
+  If the ESP32 does not answer a servo order, the agent sends this pulse and retries once.
+- `DHT_SUR_ESP32 = false`: the DHT22 is on the Pi (GPIO4); set `true` only if one is wired to the ESP32.
+
+## Servo test sketch (`test_servos/`)
+
+Stand-alone test, without the Pi: pan on D18, tilt on D19 (`TILT_BRANCHE`), serial monitor at
+115200 with "Newline": `p90`, `t60`, `c` (centre), `s` (sweep on/off). Servo red wires on VIN
+(USB 5 V) for a bench test, a separate 5 V supply in the field; never on a GPIO pin.

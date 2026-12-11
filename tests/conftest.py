@@ -83,6 +83,13 @@ class FauxESP32:
         self._noter("servo", pan, tilt)
         return {"ok": True, "pan": pan, "tilt": tilt}
 
+    def maintenance(self):
+        self._noter("maintenance")
+        return {"ok": True, "reste_s": 300}
+
+    def fermer(self):
+        pass
+
     def termine(self):
         self._noter("termine")
         return {"ok": True}
