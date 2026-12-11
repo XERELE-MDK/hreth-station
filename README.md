@@ -14,12 +14,13 @@ result to the server whenever a network is available, and alerts the farmer by S
 | `hreth_parcelle.py` | plot survey: grid of cells, measurements, model, risk score, heat map |
 | `hreth_detect.py` | diagnosis of a single leaf + leaf check |
 | `hreth_envoi.py` | SQLite upload queue (`captures/file_envoi.db`) and upload to the server; reads `station.ini` |
+| `hreth_balayage.py` | **analysis sequence**: the camera sweeps a grid of positions (servos), the photos are stitched (OpenCV, else a plain mosaic) and analysed as one plot; used by the agent |
 | `hreth_agent.py` | **live control agent** for the website: MJPEG video, real-time leaf analysis, photo + survey, uploaded-image analysis, camera orientation (servos through the ESP32), fixed list of actions; HMAC-signed requests + address filter; standard library only |
 | `materiel/` | `esp32.py` (serial link, 24 h climate), `climat.py` (DHT22 on the Pi GPIO), `gsm.py` (SIM800L SMS), `buzzer.py`, `horloge.py` |
 | `firmware/hreth_esp32/` | ESP32 firmware (see `firmware/README.md`) |
 | `systemd/hreth-cycle.service` | runs the cycle every time the Pi boots |
 | `systemd/hreth-agent.service` | keeps the live control agent running |
-| `tests/` | 46 tests without hardware (ESP32, SIM800L, camera and DHT22 simulated): `.venv/bin/pytest -q tests` |
+| `tests/` | 59 tests without hardware (ESP32, SIM800L, camera and DHT22 simulated): `.venv/bin/pytest -q tests` |
 | `tomato_resnet50_v1.tflite`, `labels.txt` | the model and the order of its 4 classes |
 | `station.exemple.ini` | configuration template, to copy to `station.ini` |
 | `installer_venv.sh` | creates the `.venv` Python environment on the Pi |
@@ -138,7 +139,27 @@ DHT22), reboot, and keep `[climat] source = gpio`. The serial link to the ESP32 
    shows « cycle automatique en cours ».
 
 The agent opens the camera only while someone watches and releases it after 30 s; the automatic
-cycle always has priority (`captures/camera.demande`).
+cycle always has priority (`captures/camera.demande`). The website reopens the video every 100 s (the
+agent ends each stream after 120 s) and retries 3 times after a cut; the agent never resends a frozen
+frame: a frame older than 4 s, or a dead capture thread, restarts the camera.
+
+## Analysis sequence
+
+The « Séquence d'analyse » button of the live page (`POST /balayage`, then `GET /balayage` for the
+progress) starts from the start position, takes a photo at each point of a grid of `colonnes` × `lignes`
+positions spaced by `pas_pan` / `pas_tilt` degrees (serpentine order, `attente_s` to let the camera settle),
+returns to the start position, stitches the photos into one image and runs the usual plot analysis on it
+(grid of cells, model on 200 cells at most, risk score, heat map). Defaults come from `[balayage]` in
+`station.ini`; the website can change them for one run (up to 5 × 4 photos). One sequence at a time; the
+result keeps the stitched image, the risk map and the summary, and can be saved as a survey (`envoyer`).
+
+- Photos are halved (1640 px wide) before stitching, and the cells are 112 px: the same ~8 cm on the
+  ground as the 224 px cells of a full-resolution survey.
+- Stitching needs overlap and texture: with the IMX219 standard lens (~62° × 49°), a 20° step leaves about
+  60 % overlap. If OpenCV is missing or finds no common points, the photos are put side by side (« mosaïque »).
+- OpenCV: `installer_venv.sh` installs `opencv-python-headless` with `--no-deps` so that pip never replaces
+  apt's numpy (Picamera2 is built against it).
+- First bench run (2026-12-11): 3 × 2 photos, 18 s from start to result.
 
 ## Troubleshooting
 
@@ -150,6 +171,9 @@ cycle always has priority (`captures/camera.demande`).
 | ESP32 replies garbled or random characters | serial console still on GPIO14/15, or mini UART | disable the console; keep `dtoverlay=disable-bt` |
 | DHT22: `Connection timed out`, kernel log `Only 0 signal edges detected` | sensor dead or not powered (the first one died during rewiring) | check + on pin 1, − on a GND pin, out on pin 7; replace the sensor |
 | DHT22: occasional `Input/output error` | read more often than every 2 s | normal; the agent spaces its reads and retries |
+| Sequence photos almost identical along pan | pan servo too weak (powered from 3V3) to turn the camera | pan servo + on VIN or a separate 5 V supply |
+| Blurred sequence photos | camera still swinging, long exposure in a dark room | increase `[balayage] attente_s`; more light |
+| Live video freezes | stream ended after 120 s or camera stalled | fixed: the site reopens the stream, the agent restarts a stalled camera |
 | ESP32 resets when a servo moves (`Brownout`) | servo powered from 3V3 or a weak USB port | servos on VIN or a separate 5 V supply, plus a capacitor |
 
 Quick test from the Pi:

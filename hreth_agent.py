@@ -44,6 +44,8 @@ journal = logging.getLogger("hreth.agent")
 ECART_MAX_S = 30
 CORPS_MAX = 10 * 1024 * 1024                 # 10 Mo : image envoyée depuis le site
 INACTIVITE_S = 30                            # caméra libérée après 30 s sans spectateur
+IMAGE_PERIMEE_S = 4                          # plus vieille : la caméra est figée, on la relance
+ECHECS_MAX = 10                              # captures ratées d'affilée avant de relancer la caméra
 
 
 # ------------------------------------------------------------------ signature (même calcul côté Django)
@@ -97,6 +99,8 @@ class GestionCamera:
         self.cam = None
         self.derniere_image = None          # PIL
         self.dernier_jpeg = None             # octets
+        self.dernier_t = 0.0                 # instant de la dernière image réussie
+        self.echecs = 0
         self.derniere_demande = 0.0
         self.fil = None
         self.erreur = None
@@ -136,20 +140,38 @@ class GestionCamera:
                     tampon = io.BytesIO()
                     img.save(tampon, "JPEG", quality=70)
                     self.derniere_image, self.dernier_jpeg, self.erreur = img, tampon.getvalue(), None
-                except Exception as e:           # une image ratée n'arrête pas le flux
+                    self.dernier_t, self.echecs = time.monotonic(), 0
+                except Exception as e:           # une image ratée n'arrête pas le flux…
                     self.erreur = str(e)
+                    self.echecs += 1
+                    if self.echecs >= ECHECS_MAX:  # … mais dix d'affilée : on relance la caméra
+                        journal.warning("caméra relancée après %d échecs (%s)", self.echecs, e)
+                        self._fermer()
+                        self.echecs = 0
+                        return
             time.sleep(self.periode)
 
     def image(self, attente_s=5.0):
-        """Dernière image (PIL, JPEG) ; ouvre la caméra si besoin."""
-        with self.verrou:
+        """Dernière image récente (PIL, JPEG) ; ouvre ou relance la caméra si besoin.
+
+        Jamais une image figée : si la dernière a plus de IMAGE_PERIMEE_S, on attend une nouvelle, et
+        si le fil de capture est mort (caméra relancée après des échecs), on le redémarre."""
+        if not self.verrou.acquire(timeout=attente_s):   # une photo pleine résolution peut durer ~2 s
+            raise CameraOccupee("la caméra ne répond plus")
+        try:
             self.derniere_demande = time.monotonic()
+            if self.cam is not None and (self.fil is None or not self.fil.is_alive()):
+                journal.warning("fil de capture arrêté : relance de la caméra")
+                self._fermer()
             self._ouvrir()
+        finally:
+            self.verrou.release()
         fin = time.monotonic() + attente_s
-        while self.dernier_jpeg is None and time.monotonic() < fin:
+        while (self.dernier_jpeg is None or time.monotonic() - self.dernier_t > IMAGE_PERIMEE_S) \
+                and time.monotonic() < fin:
             time.sleep(0.05)
-        if self.dernier_jpeg is None:
-            raise CameraOccupee(self.erreur or "la caméra ne donne pas d'image")
+        if self.dernier_jpeg is None or time.monotonic() - self.dernier_t > IMAGE_PERIMEE_S:
+            raise CameraOccupee(self.erreur or "la caméra ne donne plus d'image")
         return self.derniere_image, self.dernier_jpeg
 
     def photo(self, chemin: str) -> str:
@@ -572,6 +594,8 @@ class Agent(BaseHTTPRequestHandler):
             if url.path == "/servo":
                 self.ctx["servos"].lire_position()
                 return self._json(200, self.ctx["servos"].etat())
+            if url.path == "/balayage":
+                return self._json(200, self.ctx["balayage"].etat())
             if url.path == "/actions":
                 return self._json(200, [{"nom": n, "libelle": a[0], "groupe": a[1], "confirmation": a[2],
                                          "delai_s": a[3]} for n, a in ACTIONS.items()])
@@ -612,6 +636,8 @@ class Agent(BaseHTTPRequestHandler):
                 return self._action(url.path.split("/", 2)[2], q)
             if url.path == "/servo":
                 return self._servo(corps)
+            if url.path == "/balayage":
+                return self._balayage(corps)
             return self._erreur(404, "route inconnue")
         except (CameraOccupee, ServoIndisponible) as e:
             return self._erreur(409, str(e))
@@ -620,6 +646,23 @@ class Agent(BaseHTTPRequestHandler):
         except (Exception, SystemExit) as e:     # jamais de connexion coupée sans réponse
             journal.exception("échec %s", url.path)
             return self._erreur(500, f"erreur de l'agent : {e}")
+
+    def _balayage(self, corps: bytes):
+        """Séquence d'analyse : {"colonnes": 3, "lignes": 2, "pas_pan": 20, "pas_tilt": 20, "pan": 60,
+        "tilt": 50, "envoyer": false}, tout facultatif (défauts : [balayage] de station.ini). Répond 202
+        tout de suite ; le site suit l'avancement par GET /balayage."""
+        if self.ctx["camera"].cycle_prioritaire():
+            raise CameraOccupee("cycle automatique en cours : la caméra est à lui")
+        try:
+            demande = json.loads(corps or b"{}")
+        except ValueError:
+            return self._erreur(400, "corps JSON invalide")
+        if not isinstance(demande, dict):
+            return self._erreur(400, "corps JSON invalide")
+        try:
+            return self._json(202, self.ctx["balayage"].lancer(demande))
+        except RuntimeError as e:                # une séquence tourne déjà
+            return self._erreur(409, str(e))
 
     def _servo(self, corps: bytes):
         """{"pan": 90, "tilt": 60} (degrés, bornés aux limites) ou {"position": "pos1"} (station.ini)."""
@@ -694,7 +737,8 @@ def _temperature_cpu():
         return None
 
 
-def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None, climat=None, servos=None):
+def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None, climat=None, servos=None,
+                  balayage=None):
     a = config["agent"]
     dossier = config["stockage"]["dossier"]
     os.makedirs(dossier, exist_ok=True)
@@ -706,6 +750,11 @@ def creer_serveur(config, camera=None, analyseur=None, hote="0.0.0.0", port=None
         "climat": climat or Climat(),
         "servos": servos or Servos(config),
     }
+    from hreth_balayage import Balayage, lire_reglages
+    Agent.ctx["balayage"] = balayage or Balayage(
+        Agent.ctx["camera"], Agent.ctx["servos"],
+        lambda chemin, envoyer, position, taille: releve_parcelle(chemin, dossier, envoyer, position, taille),
+        lire_reglages(config))
     return ThreadingHTTPServer((hote, int(port if port is not None else a.get("port", "8765"))), Agent)
 
 
