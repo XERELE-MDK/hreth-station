@@ -14,6 +14,19 @@ RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, RACINE)
 
 
+@pytest.fixture(autouse=True)
+def sans_vrai_dht(tmp_path_factory, monkeypatch):
+    """Les tests ne lisent jamais le vrai DHT22 du Pi : par défaut, le pilote est cherché dans un dossier
+    vide (capteur absent). Un test qui veut un capteur passe sa propre racine (voir faux_capteur)."""
+    from materiel import climat
+    vide = tmp_path_factory.mktemp("iio_vide")
+    original = climat.lire_dht
+
+    def lire_dht(racine=vide, *args, **kwargs):
+        return original(racine, *args, **kwargs)
+    monkeypatch.setattr(climat, "lire_dht", lire_dht)
+
+
 @pytest.fixture
 def config(tmp_path, monkeypatch):
     """Un station.ini de test : dossier temporaire, pas de serveur, deux positions, un numéro."""
