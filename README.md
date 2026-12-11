@@ -45,14 +45,17 @@ exist (default values apply when they are missing).
    dtoverlay=uart5
    ```
    and disable the serial console (`sudo raspi-config` → *Interface Options* → *Serial Port*:
-   console **no**, serial port **yes**). `disable-bt` puts the full PL011 UART (stable baud rate) on
-   GPIO14/15 for the ESP32 (`/dev/serial0`) and turns Bluetooth off; `uart5` is for the SIM800L
-   (`/dev/ttyAMA5`). Check with `ls -l /dev/serial0 /dev/ttyAMA*`.
-2. **Wiring** ESP32 ↔ Pi: GPIO16 (ESP32 RX) ← Pi GPIO14 (pin 8, TX); GPIO17 (ESP32 TX) → Pi GPIO15
-   (pin 10, RX); GPIO27 (ESP32) ← Pi GPIO17 (pin 11, "done" line); **common ground** (pin 6, 9 or 14).
-   SIM800L ↔ Pi: SIM800L RX ← Pi GPIO12 (pin 32), SIM800L TX → Pi GPIO13 (pin 33), common ground.
-   Servos on the ESP32: pan (bottom) signal on GPIO18, tilt (top) on GPIO19, powered by a separate 5 V
-   supply whose ground is joined to the ESP32's.
+   console **no**, serial port **yes**), or without the menu:
+   ```bash
+   sudo raspi-config nonint do_serial_cons 1 && sudo raspi-config nonint do_serial_hw 0
+   ```
+   `disable-bt` puts the full PL011 UART (stable baud rate) on GPIO14/15 for the ESP32
+   (`/dev/serial0`) and turns Bluetooth off; `uart5` is for the SIM800L (`/dev/ttyAMA5`).
+   After the reboot, `ls -l /dev/serial0 /dev/ttyAMA*` must show `serial0 -> ttyAMA0` and `ttyAMA5`,
+   and `/boot/firmware/cmdline.txt` must no longer contain `console=serial0`.
+   Optional: `gpio=17=ip,pd` keeps the "done" line low while the ESP32 is unplugged.
+   These commands are typed **on the Pi** (`ssh hr@<pi address>`), not on the PC.
+2. **Wiring**: see [Wiring](#wiring) below (ESP32 ↔ Pi link, servos, DHT22, SIM800L).
 3. **Password-less shutdown** for the `hr` user (the cycle powers the Pi off):
    ```bash
    echo 'hr ALL=(root) NOPASSWD: /usr/sbin/shutdown' | sudo tee /etc/sudoers.d/hreth-shutdown
@@ -64,6 +67,47 @@ exist (default values apply when they are missing).
    sudo systemctl daemon-reload && sudo systemctl enable hreth-cycle.service
    ```
 5. While tuning, keep `eteindre = non` in `[cycle]`; switch to `oui` in the field.
+
+## Wiring
+
+Tested on the bench on 2026-12-11: Pi ↔ ESP32 link, both servos driven from the website, DHT22 read by
+the website. ESP32 pins are given by the label printed on the board (D18, RX2…): their physical
+position depends on the board version (30 or 38 pins).
+
+**ESP32 ↔ Raspberry Pi (UART0, 115200 baud)**
+
+| Raspberry Pi | ESP32 | Role |
+|---|---|---|
+| pin 8, GPIO14 (TXD) | RX2 (GPIO16) | orders from the Pi |
+| pin 10, GPIO15 (RXD) | TX2 (GPIO17) | ESP32 replies |
+| pin 11, GPIO17 | D27 (GPIO27) | "done" line; a short pulse (< 0.5 s) wakes the ESP32 |
+| pin 39 (or 6, 9, 14, 20, 25…), GND | GND | **common ground: mandatory** |
+
+Do not use RX0/TX0 (GPIO3/1) on the ESP32: they are the USB serial port.
+
+**Servos on the ESP32**
+
+| Servo | Signal (orange) | + (red) | − (brown) |
+|---|---|---|---|
+| pan (bottom, rotation) | D18 | **VIN** | GND |
+| tilt (top, tilt) | D19 | **VIN** | GND |
+
+- VIN is the USB 5 V: enough for a bench test. In the field, use a separate 5 V supply (12 V → 5 V
+  converter, ≥ 2 A) with its ground joined to the ESP32's, plus a 470–1000 µF capacitor across the servo supply.
+- Never power a servo from the 3V3 pin (weak torque, ESP32 brownout resets) or from a GPIO pin
+  (3.3 V, 20–40 mA). Avoid D12: it is a boot strapping pin.
+
+**DHT22 on the Raspberry Pi**
+
+| DHT22 | Raspberry Pi |
+|---|---|
+| + (VCC) | pin 1 (3.3 V) |
+| out (DATA) | pin 7 (GPIO4) |
+| − (GND) | pin 6 |
+
+**Other parts on the Pi**: SIM800L RX ← pin 32 (GPIO12, TXD5), SIM800L TX → pin 33 (GPIO13, RXD5),
+common ground; buzzer through a 2N2222 transistor on pin 15 (GPIO22); DS3231 clock on pins 3/5 (I2C),
+VCC on pin 17. Relay IN on ESP32 D26.
 
 ## Climate sensor (DHT22) on the Pi
 
@@ -87,9 +131,31 @@ DHT22), reboot, and keep `[climat] source = gpio`. The serial link to the ESP32 
    or `{"position": "pos1"}`); the agent clamps to `[servos]` in `station.ini` (same limits as the
    firmware) and allows one movement at a time. Set `inverser_pan` / `inverser_tilt = oui` if an arrow
    turns the wrong way.
+6. While the website talks to the agent (5 min window), the agent sends `{"cmd":"maintenance"}` to the
+   ESP32 every minute: the ESP32 keeps the Pi powered and listens (firmware 1.1, 2 h at most). If the
+   ESP32 sleeps, the agent wakes it with a short pulse on the "done" line and retries once. The
+   automatic cycle and the agent never use the serial port at the same time (file lock): the site then
+   shows « cycle automatique en cours ».
 
 The agent opens the camera only while someone watches and releases it after 30 s; the automatic
 cycle always has priority (`captures/camera.demande`).
+
+## Troubleshooting
+
+| Symptom | Cause found | Fix |
+|---|---|---|
+| `pas de réponse de l'ESP32`, or `commande inconnue ou incomplete` for valid commands | no common ground between the Pi and the ESP32 (the Pi's orders arrive garbled) | GND wire between a Pi GND pin and the ESP32 GND |
+| The ESP32 goes back to sleep after ~25 s | "done" line (Pi GPIO17) floating high | common ground; optionally `gpio=17=ip,pd` in `config.txt` |
+| `/dev/serial0` missing | UART not enabled | the three `config.txt` lines, then reboot |
+| ESP32 replies garbled or random characters | serial console still on GPIO14/15, or mini UART | disable the console; keep `dtoverlay=disable-bt` |
+| DHT22: `Connection timed out`, kernel log `Only 0 signal edges detected` | sensor dead or not powered (the first one died during rewiring) | check + on pin 1, − on a GND pin, out on pin 7; replace the sensor |
+| DHT22: occasional `Input/output error` | read more often than every 2 s | normal; the agent spaces its reads and retries |
+| ESP32 resets when a servo moves (`Brownout`) | servo powered from 3V3 or a weak USB port | servos on VIN or a separate 5 V supply, plus a capacitor |
+
+Quick test from the Pi:
+```bash
+cd ~/hreth && .venv/bin/python -c "from materiel.esp32 import ESP32; e=ESP32('/dev/serial0',115200); print(e.bonjour()); print(e.servo(90,80)); e.fermer()"
+```
 
 ## Manual use
 

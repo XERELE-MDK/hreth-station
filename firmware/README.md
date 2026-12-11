@@ -49,6 +49,28 @@ on site. The ESP32 then receives the exact time from the Pi and runs at 10:00 ev
   If the ESP32 does not answer a servo order, the agent sends this pulse and retries once.
 - `DHT_SUR_ESP32 = false`: the DHT22 is on the Pi (GPIO4); set `true` only if one is wired to the ESP32.
 
+Flashed and tested on 2026-12-11: `bonjour`, `maintenance` and `servo` answered from the Pi over UART0,
+both servos moved from the website (Django → Pi agent → ESP32).
+
+| Board label | GPIO | Wired to |
+|---|---|---|
+| RX2 | 16 | Pi pin 8 (GPIO14, TXD) |
+| TX2 | 17 | Pi pin 10 (GPIO15, RXD) |
+| D27 | 27 | Pi pin 11 (GPIO17), "done" / wake-up line |
+| GND | — | a Pi GND pin (e.g. pin 39): **mandatory common ground** |
+| D18 | 18 | pan servo signal (orange) |
+| D19 | 19 | tilt servo signal (orange) |
+| VIN | — | servo + (red) for a bench test; separate 5 V supply in the field |
+| D26 | 26 | relay IN |
+
+Upload without opening the IDE (port free, Arduino serial monitor closed):
+
+```bash
+CLI=/opt/arduino-ide/resources/app/lib/backend/resources/arduino-cli
+$CLI compile --fqbn esp32:esp32:esp32 firmware/hreth_esp32 && \
+$CLI upload --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 firmware/hreth_esp32
+```
+
 ## Servo test sketch (`test_servos/`)
 
 Stand-alone test, without the Pi: pan on D18, tilt on D19 (`TILT_BRANCHE`), serial monitor at
